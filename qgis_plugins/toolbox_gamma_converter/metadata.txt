@@ -1,0 +1,12 @@
+[general]
+name=Toolbox GAMMA Converter
+description=Convert GAMMA raw binary rasters to VRT, create intensity dB or complex phase display layers, and create SLC/DEM extent layers from GAMMA PAR files.
+version=0.5.3
+qgisMinimumVersion=4.2
+author=Toolbox
+email=
+category=Raster
+tags=GAMMA,SAR,InSAR,VRT,SLC,DEM
+experimental=False
+deprecated=False
+hasProcessingProvider=False

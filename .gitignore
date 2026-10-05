@@ -243,3 +243,4 @@ AGENTS.md
 .omx/
 .pytest_tmp/
 .DS_Store
+.ui_shots/
