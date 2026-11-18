@@ -244,3 +244,6 @@ AGENTS.md
 .pytest_tmp/
 .DS_Store
 .ui_shots/
+symbology-style.db
+spikes/_pytest_tmp/
+tests/_seg_tmp/
