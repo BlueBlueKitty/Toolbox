@@ -1,9 +1,9 @@
-"""工程集成：图层组、插件状态读写、侧车目录与成果落盘/恢复。
+"""工程集成：图层组、插件状态读写、分割结果文件夹与成果落盘/恢复。
 
 方案 §2.8：**默认且唯一**的模式是"随 QGIS 工程保存"——
 
 * 图层本来就在工程里，插件的非图层状态写成 ``QgsProject`` 的一个 JSON 条目；
-* Mask / 标注 / 标签表落在 ``<工程目录>/<工程名>_segmentation/`` 侧车目录里；
+* Mask / 标注 / 标签表落在 ``<工程目录>/<工程名>_segmentation/`` 分割结果文件夹里；
 * 未保存的工程（``project.fileName()`` 为空）回落到 ``~/.toolbox/segmentation/untitled/``，
   并在消息栏明确告知用户，避免"存到哪里了"的困惑。
 """
@@ -98,7 +98,7 @@ def remove_layer(project: QgsProject, layer) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 工程目录与侧车
+# 工程目录与分割结果文件夹
 # --------------------------------------------------------------------------- #
 def project_home_and_name(project: QgsProject | None = None) -> tuple[str, str]:
     """取工程目录与工程名；未保存的工程回落到 ``~/.toolbox/segmentation``。"""
@@ -116,13 +116,13 @@ def is_project_saved(project: QgsProject | None = None) -> bool:
 
 
 def project_sidecar_paths(project: QgsProject | None = None) -> dict[str, str]:
-    """当前工程的侧车路径集合。"""
+    """当前工程的分割结果文件路径集合。"""
     home, name = project_home_and_name(project)
     return sidecar_paths(home, name)
 
 
 def ensure_project_sidecars(project: QgsProject | None = None) -> dict[str, str]:
-    """创建侧车目录并返回路径集合。"""
+    """创建分割结果文件夹并返回路径集合。"""
     paths = project_sidecar_paths(project)
     Path(paths["dir"]).mkdir(parents=True, exist_ok=True)
     return paths
@@ -138,7 +138,7 @@ def sidecar_summary(project: QgsProject | None = None) -> str:
     paths = project_sidecar_paths(project)
     saved = "已保存工程" if is_project_saved(project) else "未保存工程（临时目录）"
     return (
-        f"{saved}；侧车目录 {paths['dir']}"
+        f"{saved}；分割结果文件夹 {paths['dir']}"
         f"（{MASK_FILE_NAME} / {ANNOTATIONS_FILE_NAME} / {LABELS_FILE_NAME} / {AUTOSAVE_FILE_NAME}）"
     )
 
@@ -281,7 +281,7 @@ def open_annotations(
     name: str = "分割标注",
     layer_name: str = ANNOTATION_LAYER_NAME,
 ) -> QgsVectorLayer | None:
-    """打开侧车 GeoPackage 里的标注图层；不存在或无效时返回 None。"""
+    """打开已保存的 GeoPackage 里的标注图层；不存在或无效时返回 None。"""
     if not Path(path).is_file():
         return None
     candidate = QgsVectorLayer(f"{path}|layername={layer_name}", name, "ogr")

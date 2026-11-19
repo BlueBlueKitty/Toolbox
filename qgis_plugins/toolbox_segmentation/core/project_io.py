@@ -1,7 +1,7 @@
-"""工程持久化：Mask 侧车（GeoTIFF）、标注 GeoPackage、标签表与状态 JSON。
+"""工程持久化：Mask 文件（GeoTIFF）、标注 GeoPackage、标签表与状态 JSON。
 
 QGIS 侧的插件状态存在 ``QgsProject`` 自定义属性里（adapters/project_store.py 负责），
-本模块只处理**与 Qt 无关**的那部分：侧车路径约定、Mask 的读写、状态 JSON 的原子写入。
+本模块只处理**与 Qt 无关**的那部分：分割结果文件路径约定、Mask 的读写、状态 JSON 的原子写入。
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ STATE_ENTRY_KEY = "toolbox_segmentation"
 
 
 def sidecar_dir(project_home: str, project_name: str) -> str:
-    """侧车目录：``<工程目录>/<工程名>_segmentation/``。"""
+    """分割结果文件夹：``<工程目录>/<工程名>_segmentation/``。"""
     name = Path(project_name).stem or "toolbox"
     return str(Path(project_home) / f"{name}{SIDECAR_SUFFIX}")
 
 
 def sidecar_paths(project_home: str, project_name: str) -> dict[str, str]:
-    """一次性给出所有侧车文件路径。"""
+    """一次性给出所有分割结果文件路径。"""
     base = Path(sidecar_dir(project_home, project_name))
     return {
         "dir": str(base),
@@ -42,7 +42,7 @@ def sidecar_paths(project_home: str, project_name: str) -> dict[str, str]:
 
 
 def ensure_sidecar_dir(project_home: str, project_name: str) -> str:
-    """创建侧车目录并返回路径。"""
+    """创建分割结果文件夹并返回路径。"""
     path = Path(sidecar_dir(project_home, project_name))
     path.mkdir(parents=True, exist_ok=True)
     return str(path)

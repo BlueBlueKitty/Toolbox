@@ -7,7 +7,7 @@ Phase 2 提供的最小可用闭环：
 3. 用**原生工具**画多边形/矩形 → 立即烧录进 Mask（共用 QGIS 原生撤销，一次 Ctrl+Z 同时回退）；
 4. **魔法棒**：单击取种子 → numpy 区域生长 → 预览描边 → Enter 确认（写 Mask 补丁）/ Esc 取消；
 5. **保存分割成果**：``<工程目录>/<工程名>_segmentation/`` 下的 ``mask.tif`` + ``annotations.gpkg`` +
-   ``labels.json`` + 工程内状态；**从侧车恢复**可原样加载回来；
+   ``labels.json`` + 工程内状态；**恢复分割结果**可原样加载回来；
 6. 自动保存定时器（间隔来自 ``~/.toolbox/qgis_segmentation.ini``，只写副本、不提交图层编辑）。
 """
 
@@ -21,7 +21,7 @@ import numpy as np
 from qgis.core import Qgis, QgsLayerTreeGroup, QgsProject, QgsRasterLayer
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QAction, QKeySequence, QShortcut
-from qgis.PyQt.QtWidgets import QFileDialog
+from qgis.PyQt.QtWidgets import QFileDialog, QToolBar
 
 from . import __version__ as PLUGIN_VERSION
 from .adapters.annotation_layer import AnnotationLayer
@@ -54,7 +54,7 @@ from .adapters.project_store import (
 from .core.label_store import LabelStore
 from .core.models import DocumentState, LabelClass, MagicWandParams
 from .core.project_io import pixel_geotransform, read_mask_tif, save_autosave
-from .icons import icon, material_icon
+from .icons import icon
 from .settings import (
     autosave_interval_ms,
     brush_settings,
@@ -210,6 +210,9 @@ class ToolboxSegmentationPlugin:
     def __init__(self, iface) -> None:
         self.iface = iface
         self.actions: list[QAction] = []
+        self._toolbar_actions: list[QAction] = []
+        self._toolbar: QToolBar | None = None
+        self._toolbar_toggle: QAction | None = None
         self.group = None
         self.mask_cache: MaskCache | None = None
         self.annotation_layer: AnnotationLayer | None = None
@@ -252,16 +255,34 @@ class ToolboxSegmentationPlugin:
         注意（真机反馈 #1）：**不再有"初始化分割图层"按钮** —— 导入底图（或工程里已有栅格）时
         自动创建 ``分割Mask`` + ``分割标注``，与桌面版"导入图像即开始分割"一致。
         """
-        self._add_action("选择分割底图…", "import_image", self.choose_base_image,
-                         "选择要分割的栅格图像作为底图（导入后自动创建 Mask 与标注图层）")
-        selection_action = self._tool_action("选择 Mask 区域", "select", "单击选区，Ctrl 多选，Delete 删除，点击标签改类")
+        self._toolbar = self.iface.addToolBar("图像分割")
+        self._toolbar.setObjectName("ToolboxSegmentationToolbar")
+        self._toolbar_toggle = self._toolbar.addAction(icon("toolbar_collapse"), "收起图像分割工具")
+        self._toolbar_toggle.setCheckable(True)
+        self._toolbar_toggle.setChecked(True)
+        self._toolbar_toggle.toggled.connect(self._set_toolbar_expanded)
+
+        self._add_action("打开图像…", "import_image", self.choose_base_image,
+                         "打开图像作为分割底图，并创建 Mask 和标注图层", toolbar=True)
+        self._add_action("保存项目", "save", self.save_project,
+                         "保存 QGIS 工程及关联的 Mask、标注和标签", toolbar=True)
+        self._add_action("导入 Mask…", "import_mask", self.import_mask,
+                         "导入 Mask 并替换当前 Mask，可撤销", toolbar=True)
+        self._add_action("导出 Mask…", "import_export", self.export_mask,
+                         "把当前 Mask 导出为 GeoTIFF", toolbar=True)
+        self._add_action("清空 Mask", "clear_mask", self.clear_mask,
+                         "清空当前 Mask 的全部像素，可撤销", toolbar=True)
+        selection_action = self._tool_action(
+            "选择 Mask 区域", "select", "选择 Mask 区域：单击选择，Ctrl 多选，Delete 删除，点击标签改类"
+        )
+        self.rectangle_action = self._tool_action("矩形框", "rectangle", "矩形框：按住左键拖动，松开后写入 Mask")
+        self.polygon_action = self._tool_action(
+            "多边形", "polygon", "多边形：单击添加顶点或按住左键拖动，双击、右键或回车完成"
+        )
         self.magic_wand_action = self._tool_action("魔法棒", "magic_wand",
-                                                   "单击取种子生成预览，确认后写入 Mask")
-        self.brush_action = self._tool_action("笔刷", "brush", "按住左键涂抹活动标签（Ctrl+滚轮调半径）")
-        self.eraser_action = self._tool_action("橡皮擦", "eraser", "按住左键擦除为背景（Ctrl+滚轮调半径）")
-        self.rectangle_action = self._tool_action("矩形", "rectangle", "按下拖动画矩形（自动烧录进 Mask）")
-        self.polygon_action = self._tool_action("多边形", "polygon",
-                                                "按下左键拖动连续绘制；双击/右键/回车结束")
+                                                   "魔法棒：单击图像生成预览，回车确认，Esc 取消，Ctrl+滚轮调整容差")
+        self.brush_action = self._tool_action("笔刷", "brush", "笔刷：按住左键绘制当前标签，Ctrl+滚轮调整半径")
+        self.eraser_action = self._tool_action("橡皮擦", "eraser", "橡皮擦：按住左键擦除 Mask，Ctrl+滚轮调整半径")
         self._tool_actions = {
             "select": selection_action,
             "magic_wand": self.magic_wand_action,
@@ -270,17 +291,14 @@ class ToolboxSegmentationPlugin:
             "rectangle": self.rectangle_action,
             "polygon": self.polygon_action,
         }
-        self._add_action("保存工程", "save", self.save_project,
-                         "保存分割成果到侧车目录，并保存 QGIS 工程")
         self._add_action("保存分割成果", "save_results", self.save_results,
-                         "把 Mask / 标注 / 标签表写入工程侧车目录")
+                         "单独保存 Mask、标注和标签")
         self._add_action("从分割成果恢复", "restore", self.load_results,
-                         "从工程侧车目录恢复 Mask / 标注 / 标签表")
+                         "加载此工程上次保存的分割成果")
         self._add_action("清理重复分割图层", "layers", self.cleanup_layers_action,
-                         "诊断/修复：把重复或失效的分割图层清成只留一套（并在日志里打印清单）")
+                         "移除重复或失效的分割图层")
         self._add_action("把底图放到最下层", "layers", self.lower_base_action,
                          "把底图移到图层树最下方，避免它遮住分割Mask与标注")
-        self._add_action("清空 Mask", "delete", self.clear_mask)
         self._add_action("恢复自动保存", "restore", self.restore_autosave)
         self._add_action("分标签导出 Mask", "export", self.export_class_masks)
         self._add_action("像素信息", "category", self.show_pixel_info)
@@ -298,7 +316,8 @@ class ToolboxSegmentationPlugin:
         self.label_panel_action.setChecked(label_panel_visible())
         self.label_panel_action.toggled.connect(self.toggle_label_panel)
         self.dual_view_action = self._add_action(
-            "并排视图", "compare", None, "弹出独立的并排对照窗口，与主视图同步平移/缩放/光标"
+            "独立对照窗口", "compare", None, "显示或隐藏独立对照窗口，窗口之间同步平移、缩放和光标",
+            toolbar=True,
         )
         self.dual_view_action.setCheckable(True)
         self.dual_view_action.setChecked(dual_view_visible())
@@ -323,7 +342,7 @@ class ToolboxSegmentationPlugin:
 
     def _tool_action(self, text: str, tool_name: str, tooltip: str) -> QAction:
         """建一个可勾选的工具动作（互斥由 :meth:`activate_tool` 统一处理）。"""
-        action = self._add_action(text, tool_name, None, tooltip)
+        action = self._add_action(text, tool_name, None, tooltip, toolbar=True)
         action.setCheckable(True)
         action.toggled.connect(
             lambda checked, name=tool_name: self.activate_tool(name, checked)
@@ -410,7 +429,7 @@ class ToolboxSegmentationPlugin:
         QTimer.singleShot(0, self._finish_restore_project)
 
     def _finish_restore_project(self):
-        """工程完成读取后从持久侧车建立可编辑图层。"""
+        """工程完成读取后从已保存的分割结果建立可编辑图层。"""
         if not self._project_hooks_connected:
             return
         project = QgsProject.instance()
@@ -629,9 +648,9 @@ class ToolboxSegmentationPlugin:
             )
 
     def _persist_labels(self) -> None:
-        """标签表持久化：写进工程状态；侧车目录**已知存在**时同时更新 labels.json。
+        """标签表持久化：写进工程状态；分割结果文件夹**已知存在**时同时更新 labels.json。
 
-        注意：这里刻意不对侧车目录做存在性检查（stat）——侧车目录可能在用户目录下，
+        注意：这里刻意不对分割结果文件夹做存在性检查（stat）——分割结果文件夹可能在用户目录下，
         受限环境里对工作区外路径做 stat 可能被阻塞；用 ``_sidecar_ready`` 标记代替。
         """
         project = QgsProject.instance()
@@ -761,7 +780,7 @@ class ToolboxSegmentationPlugin:
         return moved
 
     def _build_export_menu(self) -> None:
-        """「导入 / 导出」子菜单（4 个动作挂在插件菜单下，避免工具条挤满图标）。"""
+        """把其余导入和导出操作集中在插件子菜单。"""
         from qgis.PyQt.QtWidgets import QMenu
 
         window = None
@@ -771,14 +790,12 @@ class ToolboxSegmentationPlugin:
             pass
         menu = QMenu("导入 / 导出", window)
         menu.setObjectName("ToolboxSegmentationExportMenu")
+        menu.setIcon(icon("import_export"))
+        menu.setToolTipsVisible(True)
         items = (
-            ("导入底图 / 图像…", "import_image", self.choose_base_image,
-             "选择栅格图像作为底图（导入后自动创建分割图层）"),
-            ("导入 Mask…", "import", self.import_mask, "把 GeoTIFF 掩膜导入为可撤销的像素补丁"),
             ("导入矢量标注…", "export_vector", self.import_vector,
              "把外部矢量（GeoPackage/Shapefile/GeoJSON…）烧录进 Mask"),
-            ("导出 Mask…", "export", self.export_mask, "把当前 Mask 导出为 GeoTIFF"),
-            ("导出为矢量…", "export_vector", self.export_vector,
+            ("导出矢量…", "export_vector", self.export_vector,
              "逐类别多边形化并写成矢量文件（可选简化容差）"),
             ("导出数据集…", "export_dataset", self.export_dataset_dialog,
              "导出 COCO / YOLO / VOC 标注数据集"),
@@ -893,7 +910,7 @@ class ToolboxSegmentationPlugin:
         filters = ";;".join(export_io.VECTOR_FILTERS.keys())
         suggested = str(Path.home() / "mask_polygons.gpkg")
         path, selected_filter = QFileDialog.getSaveFileName(
-            self.iface.mainWindow(), "导出为矢量", suggested, filters
+            self.iface.mainWindow(), "导出矢量", suggested, filters
         )
         if not path:
             return False
@@ -1184,7 +1201,7 @@ class ToolboxSegmentationPlugin:
 
     # ------------------------------------------------------------------ 保存工程
     def save_project(self) -> bool:
-        """保存工程：先写分割成果侧车，再保存 QGIS 工程（真机反馈 #2）。"""
+        """保存工程：先写分割结果文件，再保存 QGIS 工程（真机反馈 #2）。"""
         if not self._resolve_preview():
             return False
         project = QgsProject.instance()
@@ -1281,17 +1298,31 @@ class ToolboxSegmentationPlugin:
         )
         return True
 
-    def _add_action(self, text: str, icon_key: str, slot, tooltip: str = "") -> QAction:
+    def _add_action(
+        self, text: str, icon_key: str, slot, tooltip: str = "", *, toolbar: bool = False,
+    ) -> QAction:
         action = QAction(icon(icon_key), text, self.iface.mainWindow())
         action.setObjectName(f"ToolboxSegmentation::{text}")
         action.setToolTip(tooltip or text)
         action.setStatusTip(tooltip or text)
         if slot is not None:
             action.triggered.connect(slot)
-        self.iface.addToolBarIcon(action)
+        if toolbar:
+            self._toolbar.addAction(action)
+            self._toolbar_actions.append(action)
         self.iface.addPluginToMenu("图像分割", action)
         self.actions.append(action)
         return action
+
+    def _set_toolbar_expanded(self, expanded: bool) -> None:
+        # 只改变工具栏上的动作，菜单和工具的选中状态仍由原 QAction 管理。
+        for action in self._toolbar_actions:
+            if expanded:
+                self._toolbar.addAction(action)
+            else:
+                self._toolbar.removeAction(action)
+        self._toolbar_toggle.setIcon(icon("toolbar_collapse" if expanded else "toolbar_expand"))
+        self._toolbar_toggle.setText("收起图像分割工具" if expanded else "展开图像分割工具")
 
     def unload(self) -> None:
         """卸载：**必须断开所有全局信号并移除面板**。
@@ -1334,12 +1365,17 @@ class ToolboxSegmentationPlugin:
         self._shortcuts = []
         for action in self.actions:
             try:
-                self.iface.removeToolBarIcon(action)
                 self.iface.removePluginMenu("图像分割", action)
                 action.deleteLater()
             except Exception:  # pragma: no cover
                 pass
         self.actions = []
+        self._toolbar_actions.clear()
+        if self._toolbar is not None:
+            self.iface.mainWindow().removeToolBar(self._toolbar)
+            self._toolbar.deleteLater()
+            self._toolbar = None
+            self._toolbar_toggle = None
 
     def _disconnect_all_signals(self) -> None:
         """断开本插件连接的所有全局信号（重载安全的关键）。"""
@@ -1888,7 +1924,7 @@ class ToolboxSegmentationPlugin:
         return inventory
 
     def _labels_from_state_or_sidecar(self, project: QgsProject, state: DocumentState) -> list[LabelClass]:
-        """标签来源优先级：工程状态 → 侧车 labels.json → 默认标签。"""
+        """标签来源优先级：工程状态 → 分割结果文件夹中的 labels.json → 默认标签。"""
         labels = self.label_store.labels()
         if labels and state.active_label_id is not None:
             return labels
@@ -2004,7 +2040,7 @@ class ToolboxSegmentationPlugin:
 
     # ------------------------------------------------------------------ 成果
     def save_results(self) -> bool:
-        """写侧车：mask.tif + annotations.gpkg + labels.json + 工程状态。"""
+        """保存分割结果：mask.tif + annotations.gpkg + labels.json + 工程状态。"""
         if not self._layers_alive():
             self.notify("请先初始化分割图层", level=2)
             return False
@@ -2028,13 +2064,13 @@ class ToolboxSegmentationPlugin:
         return True
 
     def load_results(self) -> bool:
-        """从侧车恢复：Mask / 标注 / 标签表一起加载回来。"""
+        """恢复分割结果：Mask / 标注 / 标签表一起加载回来。"""
         project = QgsProject.instance()
         paths = project_sidecar_paths(project)
         mask_path = Path(paths["mask"])
         annotations_path = Path(paths["annotations"])
         if not mask_path.is_file() and not annotations_path.is_file():
-            self.notify(f"侧车目录里没有可恢复的成果：{paths['dir']}", level=2)
+            self.notify(f"分割结果文件夹里没有可恢复的成果：{paths['dir']}", level=2)
             return False
         try:
             mask, metadata = (
@@ -2078,7 +2114,7 @@ class ToolboxSegmentationPlugin:
             source = open_annotations(str(annotations_path))
             if source is not None:
                 self.annotation_layer.layer.dataProvider().addFeatures(list(source.getFeatures()))
-                source = None  # 不持有侧车读句柄，Windows 下后续保存才能原子替换。
+                source = None  # 不持有分割结果文件的读取句柄，Windows 下后续保存才能原子替换。
         self.annotation_layer.set_labels(labels)
         active = load_state(project).active_label_id
         self._active_label_id = active if active in {label.id for label in labels} else (labels[0].id if labels else None)
@@ -2095,7 +2131,7 @@ class ToolboxSegmentationPlugin:
         self._sync_panel()
         self._rebuild_shortcuts()
         self.notify(
-            f"已从侧车恢复：Mask {width}×{height}、标注 {adopted} 条（{paths['dir']}）", level=0
+            f"已恢复分割结果：Mask {width}×{height}、标注 {adopted} 条（{paths['dir']}）", level=0
         )
         return True
 

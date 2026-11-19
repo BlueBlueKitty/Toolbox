@@ -30,7 +30,6 @@ from ..core.models import utc_now_iso
 
 PREVIEW_COLOR = "#ff8c00"
 MIN_FREEHAND_DISTANCE_PX = 2.0   # 连续绘制时的最小采点间距（图像像素）
-CLOSE_DISTANCE_PX = 8.0          # 单击模式下判定"闭合多边形"的距离
 
 
 class _BaseDrawTool(QgsMapTool):
@@ -229,9 +228,6 @@ class PolygonDrawTool(_BaseDrawTool):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         point = self._convert(QgsPointXY(event.mapPoint()))
-        if self._points and self._pixel_distance(self._points[0], point) <= CLOSE_DISTANCE_PX:
-            self._finish()
-            return
         self._dragging = True
         self._points.append(point)
         self._refresh_preview()
@@ -250,15 +246,8 @@ class PolygonDrawTool(_BaseDrawTool):
     def canvasReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if event.button() != Qt.MouseButton.LeftButton:
             return
-        if not self._dragging:
-            return
         self._dragging = False
-        # 按下-拖动-抬起 视为连续绘制一次成面；只点一下则等待后续单击
-        if len(self._points) >= 3 and self._is_freehand():
-            self._finish()
-
-    def _is_freehand(self) -> bool:
-        return len(self._points) >= 3
+        # 与桌面版一致，松开鼠标仅停止采点，草稿等用户确认后再提交。
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         key = event.key()

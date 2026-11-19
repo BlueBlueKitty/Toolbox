@@ -5,7 +5,7 @@
 * ``mask``（``uint16[H, W]``）是**唯一权威数据**，所有算法只改它；
 * ``QgsRasterLayer`` 只是它的"表现层"：调色板渲染、可被 QGIS 正常绘制/导出；
 * 交互期间按**脏矩形**批量 ``writeBlock``（节流），抬起/确认/保存时强制 flush；
-* 保存工程或自动保存时用 GDAL 把数据集写回侧车 ``mask.tif``（**不 commit 图层编辑**，
+* 保存工程或自动保存时用 GDAL 把数据集写入分割结果文件夹中的 ``mask.tif``（**不 commit 图层编辑**，
   因此不会清空撤销历史）。
 """
 
@@ -149,7 +149,7 @@ class MaskCache:
 
         **不能加 TILED=YES**：Phase 1 实测发现 QGIS 的 GDAL provider 对 tiled GeoTIFF
         会直接让 ``setEditable(True)`` / ``writeBlock()`` 返回 False（写入静默丢弃）。
-        落盘的侧车 ``mask.tif`` 仍然可以用 tiled+压缩（那份只读，见 project_io.write_mask_tif）。
+        已保存的 ``mask.tif`` 仍然可以用 tiled+压缩（那份只读，见 project_io.write_mask_tif）。
         """
         vsi_unlink(self._path)
         dataset = gdal.GetDriverByName("GTiff").Create(
@@ -340,7 +340,7 @@ class MaskCache:
 
     # ------------------------------------------------------------------ 持久化
     def save_to(self, path: str) -> str:
-        """把当前 Mask 落盘为侧车 GeoTIFF（原子写）。"""
+        """把当前 Mask 落盘为GeoTIFF 文件（原子写）。"""
         from ..core.project_io import write_mask_tif
 
         return write_mask_tif(

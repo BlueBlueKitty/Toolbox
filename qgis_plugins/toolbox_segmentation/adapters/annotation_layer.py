@@ -74,7 +74,7 @@ class AnnotationLayer:
             uri = f"Polygon?crs={crs_authid}&field=label_id:integer&{definition}"
             self.layer = QgsVectorLayer(uri, name, "memory")
             if path:
-                # 有 GPKG 侧车时优先用它（可被 QGIS 原生编辑/导出）
+                # 有 已保存的 GPKG 标注文件时优先用它（可被 QGIS 原生编辑/导出）
                 candidate = QgsVectorLayer(f"{path}|layername={layer_name}", name, "ogr")
                 if candidate.isValid():
                     self.layer = candidate

@@ -20,25 +20,29 @@ from qgis.PyQt.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QTransform,
 )
 
 #: 图标名 → Material Icons 连字名（全部经渲染核对，见 spikes/probe_icons.py）
 ICONS: dict[str, str] = {
+    "toolbar_collapse": "unfold_less",
+    "toolbar_expand": "unfold_more",
     "select": "select_all",
     "magic_wand": "auto_fix_high",       # 带星魔法棒
     "brush": "brush",                    # 笔刷
     "eraser": "ink_eraser",              # 橡皮擦
     "rectangle": "crop_square",          # 矩形
-    "polygon": "pentagon",               # 多边形
+    "polygon": "gesture",                # 多边形
     "freehand": "gesture",               # 连续绘制
     "save": "save",                      # 保存工程
     "save_results": "save_alt",          # 保存分割成果
-    "import": "upload",                  # 导入
+    "import_mask": "grid_on",             # 导入 Mask
     "export": "download",                # 导出
+    "import_export": "ios_share",        # 导入 / 导出菜单
     "import_image": "image",             # 导入底图/图像
     "export_vector": "polyline",         # 导出矢量
     "export_dataset": "dataset",         # 导出数据集
-    "restore": "restore",                # 从侧车恢复
+    "restore": "restore",                # 恢复分割结果
     "label_panel": "label",              # 标签面板
     "tool_panel": "tune",                # 参数面板
     "compare": "open_in_new",            # 独立并排窗口
@@ -51,7 +55,7 @@ ICONS: dict[str, str] = {
     "cat_eraser": "ink_eraser",
     "category": "category",              # 类别/标签
     "visibility": "visibility",
-    "delete": "delete",
+    "clear_mask": "delete_sweep",
     "add": "add",
 }
 
@@ -149,15 +153,13 @@ def material_pixmap(glyph: str, *, size: int = 32, color: str = "#455A64") -> QP
     return pixmap
 
 
-def material_icon(glyph: str, *, color: str = "#455A64") -> QIcon:
-    """返回 QIcon（找不到字体时返回空图标，不影响功能）。"""
-    return QIcon(material_pixmap(glyph, size=32, color=color))
-
-
 def icon(glyph_key: str, *, color: str = "#455A64") -> QIcon:
-    """按 :data:`ICONS` 里的**逻辑名**取图标（推荐用法）。
-
-    ``icon("magic_wand")`` 而不是 ``material_icon("\\ue3b1")`` —— 名字不会随字体版本漂移，
-    也不会出现"魔法棒渲染成相机"这种事。
-    """
-    return material_icon(ICONS.get(glyph_key, glyph_key), color=color)
+    """按工具名渲染图标，并应用桌面版对应工具的旋转角度。"""
+    pixmap = material_pixmap(ICONS.get(glyph_key, glyph_key), color=color)
+    # 与桌面版绘制工具栏使用同一方向，标签面板的笔刷图标无需旋转。
+    rotation = {"magic_wand": -90, "brush": 90}.get(glyph_key, 0)
+    if rotation:
+        pixmap = pixmap.transformed(
+            QTransform().rotate(rotation), Qt.TransformationMode.SmoothTransformation
+        )
+    return QIcon(pixmap)

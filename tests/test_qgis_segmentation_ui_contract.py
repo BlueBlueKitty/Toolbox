@@ -180,9 +180,9 @@ def test_ui_layer_dependencies_and_panel_contract() -> None:
     assert "def set_active_label(" in plugin_source
     assert "def activate_label_by_shortcut(" in plugin_source
     assert "def _on_labels_changed(" in plugin_source
-    # 持久化时不能去 stat 工作区外的侧车目录（受限环境会阻塞）
+    # 持久化时不能去 stat 工作区外的分割结果文件夹（受限环境会阻塞）
     persist = plugin_source.split("def _persist_labels(", 1)[1].split("\n    def ", 1)[0]
-    assert ".is_dir()" not in persist, "标签持久化不应 stat 侧车目录"
+    assert ".is_dir()" not in persist, "标签持久化不应 stat 分割结果文件夹"
     assert "_sidecar_ready" in persist
 
 

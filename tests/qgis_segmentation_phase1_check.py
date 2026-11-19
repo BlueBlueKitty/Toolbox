@@ -307,7 +307,7 @@ def main() -> int:
             except OSError:
                 pass
 
-    check("9. Mask 侧车落盘与回读", mask_roundtrip)
+    check("9. Mask 文件落盘与回读", mask_roundtrip)
 
     def project_state() -> str:
         project.clear()
@@ -323,8 +323,13 @@ def main() -> int:
     check("10. 工程状态写入/读回", project_state)
 
     def plugin_assembly() -> str:
+        from qgis.PyQt.QtWidgets import QMainWindow
+        from toolbox_segmentation.icons import is_ligature
+
         project.clear()
         created: dict[str, object] = {}
+        window = QMainWindow()
+        menu = window.menuBar().addMenu("图像分割")
 
         class StubMessageBar:
             def pushMessage(self, *args, **kwargs):  # noqa: N802 - Qt 命名
@@ -332,19 +337,16 @@ def main() -> int:
 
         class StubIface:
             def mainWindow(self):  # noqa: N802
-                return None
+                return window
 
-            def addToolBarIcon(self, action):  # noqa: N802
-                created["toolbar"] = action
+            def addToolBar(self, name):  # noqa: N802
+                return window.addToolBar(name)
 
-            def removeToolBarIcon(self, action):  # noqa: N802
-                created["toolbar_removed"] = True
+            def addPluginToMenu(self, name, action):  # noqa: N802
+                menu.addAction(action)
 
-            def addPluginToMenu(self, menu, action):  # noqa: N802
-                created["menu"] = menu
-
-            def removePluginMenu(self, menu, action):  # noqa: N802
-                created["menu_removed"] = True
+            def removePluginMenu(self, name, action):  # noqa: N802
+                menu.removeAction(action)
 
             def setActiveLayer(self, layer):  # noqa: N802
                 created["active"] = layer
@@ -354,6 +356,25 @@ def main() -> int:
 
         plugin = ToolboxSegmentationPlugin(StubIface())
         plugin.initGui()
+        toolbar = plugin._toolbar
+        toggle = plugin._toolbar_toggle
+        menu_actions = menu.actions()
+        toolbar_actions = toolbar.actions()
+        assert [action.text() for action in toolbar_actions[1:]] == [
+            "打开图像…", "保存项目", "导入 Mask…", "导出 Mask…", "清空 Mask", "选择 Mask 区域",
+            "矩形框", "多边形", "魔法棒", "笔刷", "橡皮擦", "独立对照窗口",
+        ]
+        assert {"从分割成果恢复", "清理重复分割图层"} <= {
+            action.text() for action in menu_actions
+        }
+        assert is_ligature("unfold_less") and is_ligature("unfold_more")
+        for _ in range(2):
+            assert toolbar.actions() == toolbar_actions
+            toggle.trigger()
+            assert toolbar.actions() == [toggle]
+            assert menu.actions() == menu_actions
+            toggle.trigger()
+        assert toolbar.actions() == toolbar_actions
         assert plugin.initialize_layers(), "初始化分割图层失败"
         assert plugin.mask_cache is not None and plugin.annotation_layer is not None
         assert plugin.burn_controller is not None
@@ -361,6 +382,7 @@ def main() -> int:
         assert len(list(layers)) == 2, f"应加入 2 个图层，实际 {len(list(layers))}"
         assert plugin.annotation_layer.layer.isEditable(), "标注图层应处于编辑状态"
         plugin.unload()
+        assert toolbar.isHidden() and not menu.actions()
         return f"插件装配成功（图层 2 个，消息：{str(created.get('message'))[:28]}…）"
 
     check("11. 插件装配（initGui + initialize_layers）", plugin_assembly)
@@ -469,11 +491,8 @@ def main() -> int:
                     created["window"] = window
                 return window
 
-            def addToolBarIcon(self, action):  # noqa: N802
-                created.setdefault("actions", []).append(action)
-
-            def removeToolBarIcon(self, action):  # noqa: N802
-                pass
+            def addToolBar(self, name):  # noqa: N802
+                return self.mainWindow().addToolBar(name)
 
             def addPluginToMenu(self, menu, action):  # noqa: N802
                 pass
@@ -587,9 +606,9 @@ def main() -> int:
 
             paths = project_store.project_sidecar_paths()
             for key in ("mask", "annotations", "labels"):
-                assert Path(paths[key]).is_file(), f"缺少侧车文件 {key}: {paths[key]}"
+                assert Path(paths[key]).is_file(), f"缺少分割结果文件 {key}: {paths[key]}"
 
-            # 破坏当前状态，再从侧车恢复
+            # 破坏当前状态，再恢复分割结果
             plugin.mask_cache.set_mask(np.zeros_like(mask_before))
             plugin.annotation_layer.layer.startEditing()
             for feature in list(plugin.annotation_layer.layer.getFeatures()):
@@ -597,7 +616,7 @@ def main() -> int:
             plugin.annotation_layer.layer.commitChanges()
             assert int((plugin.mask_cache.mask != 0).sum()) == 0
 
-            assert plugin.load_results(), "从侧车恢复失败"
+            assert plugin.load_results(), "恢复分割结果失败"
             restored_features = plugin.annotation_layer.layer.featureCount()
             restored_pixels = int((plugin.mask_cache.mask != 0).sum())
             assert np.array_equal(plugin.mask_cache.mask, mask_before), "Mask 未按原样恢复"
@@ -610,7 +629,7 @@ def main() -> int:
         finally:
             project_store.project_home_and_name = original_home
 
-    check("16. 工程侧车保存与恢复", sidecar_roundtrip)
+    check("16. 工程分割结果保存与恢复", sidecar_roundtrip)
 
     def magic_wand_end_to_end() -> str:
         """魔法棒：取所见像素 → 区域生长 → 预览 → 确认写 Mask → 可撤销。"""
@@ -808,7 +827,7 @@ def main() -> int:
 
         from toolbox_segmentation.core.models import LabelClass
 
-        # 侧车目录必须指向工作区：否则会读到用户真实 ~/.toolbox 下的 labels.json，
+        # 分割结果文件夹必须指向工作区：否则会读到用户真实 ~/.toolbox 下的 labels.json，
         # 初始标签数就不确定（这个检查曾经因此变得依赖环境而失败）
         import toolbox_segmentation.adapters.project_store as project_store
 
@@ -1265,8 +1284,8 @@ def main() -> int:
         )
         assert plugin.annotation_layer.layer.isEditable(), "标注图层应自动进入编辑态"
 
-        # #2 保存工程按钮：先写侧车，再触发 QGIS 保存
-        assert any(action.text() == "保存工程" for action in plugin.actions), "缺少「保存工程」按钮"
+        # #2 保存工程按钮：先保存分割结果，再触发 QGIS 保存
+        assert any(action.text() == "保存项目" for action in plugin.actions), "缺少「保存项目」按钮"
         project = QgsProject.instance()
         project.setFileName(str(WORKDIR / "phase7_saved.qgz"))
         assert plugin.save_project()
@@ -1283,7 +1302,7 @@ def main() -> int:
                 assert icons_module.is_ligature(glyph), f"图标 {key}（{glyph}）不是真连字"
         for key in (
             "magic_wand", "brush", "eraser", "rectangle", "polygon", "save",
-            "save_results", "import", "export", "tool_panel", "label_panel", "compare",
+            "save_results", "import_mask", "import_export", "export", "tool_panel", "label_panel", "compare",
         ):
             pixmap = icons_module.material_pixmap(icons_module.ICONS[key], size=32)
             image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
@@ -1426,13 +1445,20 @@ def main() -> int:
         assert plugin.annotation_layer.layer.featureCount() == features_before
 
         polygon = PolygonDrawTool(canvas, context)
-        polygon._points = [
+        from types import SimpleNamespace
+        from qgis.PyQt.QtCore import Qt
+
+        for point in (
             QgsPointXY(30.0, 40.0),
             QgsPointXY(40.0, 40.0),
             QgsPointXY(40.0, 30.0),
             QgsPointXY(30.0, 30.0),
-        ]
-        polygon._finish()
+        ):
+            event = SimpleNamespace(button=lambda: Qt.MouseButton.LeftButton, mapPoint=lambda: point)
+            polygon.canvasPressEvent(event)
+            polygon.canvasReleaseEvent(event)
+        assert int((plugin.mask_cache.mask != 0).sum()) == 0, "逐点绘制应保留草稿，等待确认"
+        polygon.canvasDoubleClickEvent(event)
         polygon_painted = int((plugin.mask_cache.mask != 0).sum())
         assert polygon_painted == 100, f"多边形应当烧录 100 像素：{polygon_painted}"
         plugin.annotation_layer.layer.undoStack().undo()

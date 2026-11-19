@@ -235,7 +235,7 @@ class BurnController:
     def adopt_current_state(self) -> int:
         """把图层当前状态直接记为"已烧录"，**不改动任何像素**。
 
-        从侧车恢复（mask.tif + annotations.gpkg）时用：像素来自文件，
+        恢复分割结果（mask.tif + annotations.gpkg）时用：像素来自文件，
         只需把快照对齐，否则控制器会以为要素还没烧录而重复烧一遍。
         """
         adopted = 0
