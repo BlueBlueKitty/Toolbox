@@ -1,0 +1,10 @@
+[general]
+name=Toolbox TIFF Boundary
+description=提取 TIFF 完整影像外框
+version=0.1.0
+qgisMinimumVersion=4.2
+author=Toolbox
+email=
+category=Raster
+experimental=True
+hasProcessingProvider=False

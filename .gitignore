@@ -1,4 +1,5 @@
 # Byte-compiled / optimized / DLL files
+.scratch/raster-tools/
 __pycache__/
 *.py[codz]
 *$py.class
@@ -247,3 +248,4 @@ AGENTS.md
 symbology-style.db
 spikes/_pytest_tmp/
 tests/_seg_tmp/
+.scratch/

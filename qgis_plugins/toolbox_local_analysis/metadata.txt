@@ -1,0 +1,10 @@
+[general]
+name=Toolbox Local Analysis
+description=区域直方图与沿线像素分析
+version=0.1.0
+qgisMinimumVersion=4.2
+author=Toolbox
+email=
+category=Raster
+experimental=True
+hasProcessingProvider=False

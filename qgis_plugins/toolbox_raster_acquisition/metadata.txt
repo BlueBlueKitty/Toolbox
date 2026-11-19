@@ -1,0 +1,10 @@
+[general]
+name=Toolbox Raster Acquisition
+description=本地栅格获取与在线 DEM 下载
+version=0.1.7
+qgisMinimumVersion=4.2
+author=Toolbox
+email=
+category=Raster
+experimental=True
+hasProcessingProvider=False
