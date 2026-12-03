@@ -9,7 +9,7 @@ from qgis.core import (QgsApplication, QgsCoordinateTransform, QgsGeometry, QgsM
                        QgsPointXY, QgsProject, QgsWkbTypes)
 from qgis.gui import QgsMapLayerComboBox, QgsVertexMarker, QgsRubberBand
 from .runtime import Capture, Task, settings
-from .core.analysis import region, profile
+from .core.analysis import open_raster, region, profile
 
 
 class AnalysisInfo(QPlainTextEdit):
@@ -101,9 +101,15 @@ class Plugin:
         self.bands.blockSignals(True); self.bands.clear()
         layer = self.layer.currentLayer()
         if layer:
-            self.bands.addItem("全部波段", None)
-            for i in range(1, layer.bandCount()+1):
-                self.bands.addItem(f"{i}: {layer.bandName(i)}", i)
+            try:
+                dataset = open_raster(layer.source())
+                count = dataset.RasterCount
+                dataset = None
+                self.bands.addItem("全部波段", None)
+                for i in range(1, count+1):
+                    self.bands.addItem(f"{i}: {layer.bandName(i)}", i)
+            except Exception as exc:
+                self.info.setText(str(exc))
         self.bands.blockSignals(False)
 
     def capture(self, line):
@@ -123,6 +129,8 @@ class Plugin:
         layer = self.layer.currentLayer()
         if layer is None:
             return
+        if self.bands.count() == 0:
+            return
         try:
             crs = layer.crs()
             geometry = QgsGeometry(geometry)
@@ -130,7 +138,8 @@ class Plugin:
             if crs.isValid() and source_crs != crs:
                 geometry = geometry.densifyByCount(32)
                 geometry.transform(QgsCoordinateTransform(source_crs, crs, QgsProject.instance()))
-            numbers = ([self.bands.currentData()] if self.bands.currentData() else list(range(1, layer.bandCount()+1)))
+            numbers = ([self.bands.currentData()] if self.bands.currentData() else
+                       [self.bands.itemData(i) for i in range(1, self.bands.count())])
             path, mode = layer.source(), self.mode.currentData()
             is_line = geometry.type() == QgsWkbTypes.GeometryType.LineGeometry
             payload = [(p.x(), p.y()) for p in geometry.asPolyline()] if is_line else geometry.asWkt()

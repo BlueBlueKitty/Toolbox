@@ -86,6 +86,21 @@ def run():
     wait(local)
     assert local.regions, local.info.text()
     assert local.regions[0][1][0]['stats']['count']==64, local.info.text()
+    # QGIS exposes a dataset mask as an additional virtual alpha band.
+    masked_path=WORK/'masked.tif'
+    ds=gdal.GetDriverByName('GTiff').Create(str(masked_path), 20, 20, 1, gdal.GDT_Byte)
+    ds.SetGeoTransform((0,.1,0,2,0,-.1)); ds.SetProjection(srs.ExportToWkt())
+    band=ds.GetRasterBand(1); band.WriteArray(np.ones((20,20),dtype=np.uint8))
+    band.CreateMaskBand(gdal.GMF_PER_DATASET)
+    mask=np.full((20,20),255,dtype=np.uint8); mask[0,0]=0
+    band.GetMaskBand().WriteArray(mask); band=None; ds=None
+    masked=QgsRasterLayer(str(masked_path),'Masked','gdal'); assert masked.isValid()
+    assert masked.bandCount()==2
+    QgsProject.instance().addMapLayer(masked); local.layer.setLayer(masked)
+    assert local.bands.count()==2
+    local.analyze(QgsGeometry.fromRect(masked.extent())); wait(local)
+    assert local.regions and local.regions[0][1][0]['stats']['count']==399, local.info.text()
+    local.layer.setLayer(layer)
     local.capture(True)
     from qgis.core import QgsPointXY
     local.analyze(QgsGeometry.fromPolylineXY([QgsPointXY(.05,1.95),QgsPointXY(.95,1.95)]))
