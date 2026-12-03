@@ -302,7 +302,6 @@ class ToolboxSegmentationPlugin(QObject):
         startup = getattr(self.iface, "initializationCompleted", None)
         if startup is not None:
             startup.connect(self._collapse_on_startup)
-        self._log(f"插件已加载（版本 {PLUGIN_VERSION}）")
         # 插件加载时的唯一自动行为：**工程里已经有我们的分割图层**才接管它们。
         # 绝不因为"工程里有栅格"就自动建层 —— 否则别的插件（例如 water_edit_qgis）
         # 加载影像时会把「Toolbox 分割」分组一起带出来（真机反馈）。

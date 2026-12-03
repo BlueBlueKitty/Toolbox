@@ -1,0 +1,12 @@
+[general]
+name=Toolbox DEM Terrain
+icon=icon.svg
+description=Render elevation colors and hillshade with unit-aware terrain shading.
+version=0.3.3
+qgisMinimumVersion=4.2
+author=Toolbox
+category=Raster
+tags=DEM,terrain,hillshade,elevation
+experimental=False
+deprecated=False
+hasProcessingProvider=False

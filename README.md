@@ -1,6 +1,6 @@
 # Toolbox · QGIS 遥感工具箱
 
-Toolbox 提供五个可独立安装的 QGIS 插件，涵盖 GAMMA 数据转换、栅格分析与获取、影像标注和 TIFF 外框提取。需要 **QGIS 4.2 或更新版本**。
+Toolbox 提供六个可独立安装的 QGIS 插件，涵盖 DEM 地貌渲染、GAMMA 数据转换、栅格分析与获取、影像标注和 TIFF 外框提取。需要 **QGIS 4.2 或更新版本**。
 
 ## 安装
 
@@ -10,6 +10,7 @@ Toolbox 提供五个可独立安装的 QGIS 插件，涵盖 GAMMA 数据转换�
 
 | 插件 | 下载文件 | QGIS 入口 |
 | --- | --- | --- |
+| DEM 地貌渲染 | `toolbox_dem_terrain.zip` | 栅格 → Toolbox → DEM 地貌渲染 |
 | GAMMA 文件转换 | `toolbox_gamma_converter.zip` | 插件菜单中的 Toolbox，或工具栏「GAMMA 文件转换」 |
 | 图像局部分析 | `toolbox_local_analysis.zip` | 栅格 → Toolbox → 图像局部分析 |
 | 栅格数据获取 | `toolbox_raster_acquisition.zip` | 栅格 → Toolbox → 栅格数据获取 |
@@ -21,6 +22,10 @@ Toolbox 提供五个可独立安装的 QGIS 插件，涵盖 GAMMA 数据转换�
 ## 插件使用
 
 以下截图由 QGIS 4.2.2 加载插件后通过脚本生成，使用合成示例栅格。
+
+### DEM 地貌渲染
+
+选择 QGIS 栅格或导入 GeoTIFF，选择高程波段及单位（默认为米）、色带和高程范围，再点击“地貌渲染”。插件直接修改所选 DEM 的设色，在其下方加入预先计算的山体阴影；阴影保存为 DEM 同目录下的 `原文件名_hillshade.tif`。修改光照、高度角、垂直夸张或高程单位后，阴影会在后台重新计算。“恢复默认值”会重置渲染参数；已有渲染的 DEM 会重新计算阴影。已有同名文件会被覆盖，QGIS 中打开该文件的图层会先关闭；如果文件被其他程序占用或没有写入权限，插件会提示并保留原文件。地理坐标 DEM 自动选择局部投影进行计算，范围超过 30 度时请先分区或投影。色带提供自然地形、Global Mapper 风格及五种 GMT 地形配色，默认使用 GMT_dem4；GMT 色带按当前高程范围归一化，并保留原始颜色节点的相对位置。高程范围支持采样估计、2%–98% 和手动设置。默认不接受 Byte、复数或调色板波段；数据类型本身不能证明数据是 DEM。
 
 ### GAMMA 文件转换
 
@@ -58,13 +63,13 @@ Toolbox 提供五个可独立安装的 QGIS 插件，涵盖 GAMMA 数据转换�
 
 ## 源码与发布
 
-插件源码位于 `qgis_plugins/`。可以用普通 Python 本地生成五个安装包：
+插件源码位于 `qgis_plugins/`。可以用普通 Python 本地生成六个安装包：
 
 ```bash
 python scripts/package_qgis_plugins.py
 ```
 
-ZIP 默认输出到 `dist/`。将待发布的代码合入主分支后，创建并推送新的 `v*` Git 标签。GitHub Actions 自动打包五个插件，从当前标签可达的最近一个旧版本标签起收集提交标题和短哈希，并创建 GitHub Release。首次发版没有旧标签时，使用当前标签可达的提交历史。各插件的版本号由对应的 `metadata.txt` 管理。
+ZIP 默认输出到 `dist/`。将待发布的代码合入主分支后，创建并推送新的 `v*` Git 标签。GitHub Actions 自动打包六个插件，从当前标签可达的最近一个旧版本标签起收集提交标题和短哈希，并创建 GitHub Release。首次发版没有旧标签时，使用当前标签可达的提交历史。各插件的版本号由对应的 `metadata.txt` 管理。
 
 原独立桌面版源码保留在 `main.py` 和 `src/`，可浏览其 PySide6 实现。新版本的下载附件为 QGIS 插件 ZIP。
 

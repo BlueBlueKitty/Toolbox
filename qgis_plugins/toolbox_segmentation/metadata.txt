@@ -2,7 +2,7 @@
 name=Toolbox Image Segmentation
 icon=icon.svg
 description=Semantic segmentation toolbox for QGIS: raster label mask as the single source of truth, magic wand, brush/eraser, label classes, QGIS-native polygon digitizing burned into the mask, dual side-by-side synchronized views, and raster-to-vector export.
-version=0.15.0
+version=0.15.1
 qgisMinimumVersion=4.2
 author=Toolbox
 email=

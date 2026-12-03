@@ -6,6 +6,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = (
+    "toolbox_dem_terrain",
     "toolbox_gamma_converter",
     "toolbox_local_analysis",
     "toolbox_raster_acquisition",

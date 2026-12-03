@@ -60,6 +60,7 @@ jobs:
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
+            release-assets/toolbox_dem_terrain.zip
             release-assets/toolbox_gamma_converter.zip
             release-assets/toolbox_local_analysis.zip
             release-assets/toolbox_raster_acquisition.zip

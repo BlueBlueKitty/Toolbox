@@ -106,7 +106,7 @@ def main() -> int:
     init_qgis()
 
     import numpy as np
-    from qgis.core import QgsApplication, QgsProject
+    from qgis.core import Qgis, QgsApplication, QgsProject
 
     # 设置文件必须落在工作区内：受限模式下子进程向 ~/.toolbox 建目录会卡住
     # （真机无此限制；这里做一次全局重定向，覆盖所有调用 save_settings 的检查）
@@ -287,7 +287,16 @@ def main() -> int:
                 return StubMessageBar()
 
         plugin = ToolboxSegmentationPlugin(StubIface())
-        plugin.initGui()
+        startup_logs = []
+        def capture_startup(message, tag, level, format):
+            if tag == "Toolbox 图像分割": startup_logs.append(message)
+        log_signal = QgsApplication.messageLog().messageReceivedWithFormat
+        log_signal.connect(capture_startup)
+        try:
+            plugin.initGui()
+        finally:
+            log_signal.disconnect(capture_startup)
+        assert not startup_logs, f"启动时不应创建图像分割日志标签: {startup_logs}"
         window.show()
         QgsApplication.processEvents()
         toolbar = plugin._toolbar
