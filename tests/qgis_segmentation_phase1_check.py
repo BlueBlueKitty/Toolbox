@@ -437,7 +437,7 @@ def main() -> int:
     check("13. /vsimem 删除守卫", unlink_guard)
 
     # ------------------------------------------------------------------ Phase 2
-    def make_disk_raster(name: str, data: np.ndarray, geotransform, epsg: int):
+    def make_disk_raster(name: str, data: np.ndarray, geotransform, epsg: int | None):
         """在工作目录里造一个真实磁盘栅格，供底图导入测试使用。"""
         from osgeo import gdal, osr
 
@@ -451,10 +451,12 @@ def main() -> int:
         dataset = gdal.GetDriverByName("GTiff").Create(
             str(path), width, height, bands, gdal.GDT_Byte
         )
-        dataset.SetGeoTransform([float(value) for value in geotransform])
-        srs = osr.SpatialReference()
-        srs.ImportFromEPSG(int(epsg))
-        dataset.SetProjection(srs.ExportToWkt())
+        if geotransform is not None:
+            dataset.SetGeoTransform([float(value) for value in geotransform])
+        if epsg is not None:
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(epsg)
+            dataset.SetProjection(srs.ExportToWkt())
         if bands == 1:
             dataset.GetRasterBand(1).WriteArray(data if data.ndim == 2 else data[..., 0])
         else:
@@ -471,6 +473,9 @@ def main() -> int:
         class StubMessageBar:
             def pushMessage(self, *args, **kwargs):  # noqa: N802
                 created["message"] = args[1] if len(args) > 1 else ""
+
+            pushSuccess = pushMessage
+            pushWarning = pushMessage
 
         class StubIface:
             def mainWindow(self):  # noqa: N802
@@ -1063,6 +1068,74 @@ def main() -> int:
         )
 
     check("21. 导入导出（Mask / 矢量 / COCO / YOLO / VOC）", export_import)
+
+    def export_pixel_image():
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        from osgeo import gdal
+        from qgis.core import QgsProject, QgsRasterLayer
+        from qgis.PyQt.QtWidgets import QMessageBox
+        from toolbox_segmentation.core.models import LabelClass
+        from toolbox_segmentation.ui.export_dialog import ExportDialog
+
+        project = QgsProject.instance()
+        project.clear()
+        plugin, _created = make_plugin()
+        path = make_disk_raster("export_no_georef.tif", np.zeros((16, 16), np.uint8), None, None)
+        layer = QgsRasterLayer(str(path), "export_no_georef", "gdal")
+        project.addMapLayer(layer)
+        assert plugin.use_base_layer(layer)
+        plugin.label_store.set_labels([LabelClass(2, "Water", "#0000ff"), LabelClass(5, "Land", "#00ff00")])
+        mask = plugin.mask_cache.mask
+        mask[1:4, 2:5] = 2
+        mask[8:13, 1:5] = 5
+
+        with tempfile.TemporaryDirectory(dir=WORKDIR) as output_dir:
+            directory = Path(output_dir)
+            vector_path = directory / "pixel.gpkg"
+            assert not plugin.export_vector(str(vector_path), "GPKG", 0)
+            assert not vector_path.exists()
+
+            for suffix in (".tif", ".png", ".bmp"):
+                def configure(dialog):
+                    assert [dialog.vector_format.itemText(i) for i in range(dialog.vector_format.count())] == [
+                        "COCO", "YOLO", "VOC",
+                    ]
+                    dialog.folder.setText(output_dir)
+                    dialog.name.setText("pixel")
+                    dialog.raster_enabled.setChecked(True)
+                    dialog.raster_format.setCurrentIndex(dialog.raster_format.findData(suffix))
+                    dialog.split_masks.setChecked(True)
+                    dialog.vector_enabled.setChecked(True)
+                    dialog.vector_format.setCurrentIndex(1)
+                    return 1
+
+                with patch.object(ExportDialog, "exec", configure):
+                    assert plugin.show_export_dialog(), plugin.last_message
+                assert (directory / f"pixel{suffix}").is_file()
+                for index, label_id in enumerate((2, 5), start=1):
+                    split_path = directory / f"pixel{index}{suffix}"
+                    dataset = gdal.Open(str(split_path))
+                    np.testing.assert_array_equal(dataset.ReadAsArray(), mask == label_id)
+                    dataset = None
+                    if suffix != ".tif":
+                        mapping = json.loads(Path(str(split_path) + ".labels.json").read_text(encoding="utf-8"))
+                        assert mapping["1"]["value"] == label_id
+            assert (directory / "pixel_yolo" / "pixel.txt").is_file()
+
+            dialog = ExportDialog(None, "overwrite", {}, output_dir, {"raster_format": ".png"}, label_count=2)
+            dialog.split_masks.setChecked(True)
+            (directory / "overwrite2.png.labels.json").write_text("existing", encoding="utf-8")
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as confirm:
+                dialog.accept()
+                confirm.assert_called_once()
+                assert not dialog.result()
+
+        return "无地理参考只开放 Mask 和训练数据集；三种 Mask 格式均按标签拆分"
+
+    check("21a. 无地理参考导出及按标签拆分 Mask", export_pixel_image)
 
     def comparison_views() -> str:
         from qgis.core import QgsPointXY, QgsRasterLayer

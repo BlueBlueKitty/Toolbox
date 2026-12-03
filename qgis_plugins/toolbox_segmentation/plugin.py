@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -874,9 +875,11 @@ class ToolboxSegmentationPlugin(QObject):
         stem = Path(base.source()).stem if is_alive(base) else "mask"
         project = QgsProject.instance()
         state = self._document_state()
+        labels = self.label_store.labels()
+        vector_formats = export_io.VECTOR_FILTERS if self._has_georeferenced_base() else {}
         dialog = ExportDialog(
-            self._main_window(), f"{stem}_mask", export_io.VECTOR_FILTERS,
-            last_directory("export"), state.export_dialog,
+            self._main_window(), f"{stem}_mask", vector_formats,
+            last_directory("export"), state.export_dialog, label_count=len(labels),
         )
         if not dialog.exec():
             return False
@@ -889,6 +892,8 @@ class ToolboxSegmentationPlugin(QObject):
         results = []
         if raster:
             results.append(self.export_mask(str(raster)))
+            for path, label in zip(dialog.split_mask_paths(), labels):
+                results.append(self.export_mask(str(path), label=label))
         if vector:
             results.append(self.export_vector(str(vector), driver, tolerance))
         if dataset:
@@ -908,20 +913,34 @@ class ToolboxSegmentationPlugin(QObject):
                 bar.pushWarning("导出未完成", message)
         return success
 
-    def export_mask(self, path: str) -> bool:
+    def _has_georeferenced_base(self) -> bool:
+        base = self.base_layer
+        return bool(
+            is_alive(base) and base.crs().isValid()
+            and not base.customProperty("toolbox_segmentation/virtual_reference", False)
+        )
+
+    def export_mask(self, path: str, *, label: LabelClass | None = None) -> bool:
         """导出当前 Mask 为 GeoTIFF、PNG 或 BMP。"""
         try:
+            mask = self.mask_cache.mask
+            labels = self.label_store.labels() if label is None else [label]
             if Path(path).suffix.lower() in (".png", ".bmp"):
                 from .core.mask_io import write_palette_mask
-                write_palette_mask(path, self.mask_cache.mask, self.label_store.labels())
+                if label is not None:
+                    mask = np.where(mask == label.id, mask, 0)
+                write_palette_mask(path, mask, labels)
                 self.notify(f"Mask 已导出：{path}", level=0)
                 return True
+            if label is not None:
+                mask = (mask == label.id).astype(np.uint16)
+                labels = [replace(label, id=1)]
             written = export_io.export_mask_to_tif(
-                self.mask_cache.mask,
+                mask,
                 path,
                 self.mask_cache.geotransform,
                 self.mask_cache.crs_wkt,
-                labels=self.label_store.labels(),
+                labels=labels,
             )
         except Exception as exc:
             self.notify(f"导出 Mask 失败：{exc}", level=2)
@@ -931,6 +950,9 @@ class ToolboxSegmentationPlugin(QObject):
 
     def export_vector(self, path: str, driver: str, tolerance: float) -> bool:
         """将正式 Mask 按类别多边形化并保存。"""
+        if not self._has_georeferenced_base():
+            self.notify("底图没有地理参考，可导出 Mask 或训练数据集。", level=2)
+            return False
         crs = self.mask_cache.layer.crs() if self.mask_cache.is_alive() else None
         try:
             result = export_io.export_mask_to_vector(

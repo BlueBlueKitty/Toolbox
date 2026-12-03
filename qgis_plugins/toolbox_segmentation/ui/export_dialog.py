@@ -9,9 +9,10 @@ from qgis.PyQt.QtWidgets import (
 
 
 class ExportDialog(QDialog):
-    def __init__(self, parent, stem, vector_formats, directory, settings=None):
+    def __init__(self, parent, stem, vector_formats, directory, settings=None, *, label_count=0):
         super().__init__(parent)
         settings = settings or {}
+        self.label_count = label_count
         self.setWindowTitle("导出分割结果")
         form = QFormLayout(self)
         self.folder = QLineEdit(settings.get("directory") or directory)
@@ -36,7 +37,16 @@ class ExportDialog(QDialog):
         if raster_index >= 0:
             self.raster_format.setCurrentIndex(raster_index)
 
-        self.vector_enabled = QCheckBox("矢量 / 数据集")
+        self.split_masks = QCheckBox("另按标签分别导出 Mask")
+        self.split_masks.setToolTip("按标签顺序在文件名末尾添加 1、2、3…，每张 Mask 的像素值为 0 或 1")
+        self.split_masks.setChecked(settings.get("split_masks", False))
+        self.split_masks.setEnabled(self.raster_enabled.isChecked() and self.label_count > 0)
+        self.raster_enabled.toggled.connect(
+            lambda enabled: self.split_masks.setEnabled(enabled and self.label_count > 0)
+        )
+        form.addRow(self.split_masks)
+
+        self.vector_enabled = QCheckBox("矢量 / 数据集" if vector_formats else "训练数据集")
         self.vector_format = QComboBox()
         for name, data in vector_formats.items():
             self.vector_format.addItem(name, data)
@@ -54,6 +64,7 @@ class ExportDialog(QDialog):
         self.tolerance.setSuffix(" 像素")
         self.tolerance.setValue(settings.get("tolerance", 0.0))
         form.addRow("矢量简化容差", self.tolerance)
+        form.setRowVisible(self.tolerance, bool(vector_formats))
         self.vector_enabled.toggled.connect(self._sync_vector)
         self.vector_format.currentIndexChanged.connect(self._sync_vector)
         self._sync_vector()
@@ -89,12 +100,19 @@ class ExportDialog(QDialog):
         dataset = driver if self.vector_enabled.isChecked() and not suffix else None
         return raster, vector, driver, self.tolerance.value(), dataset
 
+    def split_mask_paths(self):
+        if not self.raster_enabled.isChecked() or not self.split_masks.isChecked():
+            return []
+        suffix = self.raster_format.currentData()
+        return [self.directory / f"{self.stem}{i}{suffix}" for i in range(1, self.label_count + 1)]
+
     def settings(self):
         return {
             "directory": str(self.directory.absolute()),
             "stem": self.stem,
             "raster_enabled": self.raster_enabled.isChecked(),
             "raster_format": self.raster_format.currentData(),
+            "split_masks": self.split_masks.isChecked(),
             "vector_enabled": self.vector_enabled.isChecked(),
             "vector_format": self.vector_format.currentData()[0],
             "tolerance": self.tolerance.value(),
@@ -107,14 +125,14 @@ class ExportDialog(QDialog):
             QMessageBox.warning(self, "导出分割结果", "请输入输出目录和有效的文件名。")
             return
         raster, vector, _, _, dataset = self.outputs()
-        paths = [path for path in (raster, vector) if path is not None]
+        masks = [raster, *self.split_mask_paths()] if raster else []
+        paths = masks + ([vector] if vector else [])
         if dataset:
             paths.append(self.directory / f"{self.stem}_{dataset}")
         if not paths:
             QMessageBox.warning(self, "导出分割结果", "请至少选择一项导出内容。")
             return
-        if raster and raster.suffix in (".png", ".bmp"):
-            paths.append(raster.with_name(raster.name + ".labels.json"))
+        paths.extend(path.with_name(path.name + ".labels.json") for path in masks if path.suffix in (".png", ".bmp"))
         if any(path.exists() for path in paths):
             if QMessageBox.question(self, "覆盖导出结果", "输出位置已有同名成果，是否继续？") != QMessageBox.StandardButton.Yes:
                 return
