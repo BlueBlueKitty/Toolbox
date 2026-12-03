@@ -7,14 +7,17 @@ from qgis.PyQt.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, Q
     QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QScrollBar, QSizePolicy, QVBoxLayout, QWidget)
 from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
-    QgsGeometry, QgsProject, QgsRasterLayer, QgsRectangle, QgsVectorLayer, QgsWkbTypes)
+    QgsGeometry, QgsProject, QgsRasterLayer, QgsRectangle, QgsVectorLayer, QgsWkbTypes,
+    QgsLineSymbol, QgsMarkerSymbol, QgsMarkerLineSymbolLayer)
 from qgis.gui import QgsMapLayerComboBox, QgsRubberBand
 from .runtime import Capture, Task, settings
 from .maps import add_basemap, geometry_bounds, is_basemap
 from .admin_dialog import AdministrativeRegionDialog
 from .core.sources import SOURCES, collect, validate_bounds, wgs84_extent
-from .core.processing import acquire, output_exists, publish_output
+from .core.multisource import LAYERS, CATEGORICAL, collect_multi
+from .core.processing import acquire, output_exists, publish_output, publish_outputs
 from .core.online import DATASETS, download
+from .core.vector import VECTOR_SOURCES, clip_vector
 
 
 class LogView(QPlainTextEdit):
@@ -125,16 +128,26 @@ class Plugin:
             self.compass_grid.addWidget(spin,*positions[len(self.coordinates)-1])
         controls.addLayout(self.compass_grid)
         form=QFormLayout()
-        self.method = QComboBox(); self.method.addItems(["本地数据", "OpenTopography 在线 DEM"])
+        self.method = QComboBox(); self.method.addItems(["本地数据", "OpenTopography 在线 DEM", "本地全球矢量"])
         self.method.setCurrentIndex(self.config.value("method", 0, type=int))
         form.addRow("获取方式", self.method)
         self.source = QComboBox()
         for source in SOURCES: self.source.addItem(source.title, source.key)
         self.source.setCurrentIndex(max(0, self.source.findData(self.config.value("source", "srtm"))))
         form.addRow("本地产品", self.source)
+        self.vector_source = QComboBox()
+        for item in VECTOR_SOURCES: self.vector_source.addItem(item.title, item.key)
+        self.vector_source.setCurrentIndex(max(0, self.vector_source.findData(self.config.value('vector_source', 'grit'))))
+        form.addRow('矢量产品', self.vector_source)
+        self.vector_path = QLineEdit(); row = QHBoxLayout(); row.addWidget(self.vector_path)
+        self.button(row, '浏览…', self.browse_vector); form.addRow('矢量数据文件', row)
         self.folder = QLineEdit(); row = QHBoxLayout(); row.addWidget(self.folder)
         self.button(row, "浏览…", self.browse_folder); form.addRow("产品根目录", row)
-        self.resampling = QComboBox(); self.resampling.addItem("最近邻", "near"); self.resampling.addItem("双线性", "bilinear")
+        self.datum = QComboBox(); self.datum.addItem("EGM2008 正高", "EGM"); self.datum.addItem("WGS84 椭球高", "W84")
+        self.datum.setCurrentIndex(max(0, self.datum.findData(self.config.value('edem_datum', 'EGM'))))
+        form.addRow("EDEM 高程基准", self.datum)
+        self.resampling = QComboBox(); self.resampling.addItem("双线性", "bilinear"); self.resampling.addItem("最近邻", "near")
+        self.resampling.setToolTip("分类数据使用最近邻；多图层产品中的分类图层也使用最近邻。")
         form.addRow("重采样", self.resampling)
         self.dataset = QComboBox(); self.dataset.addItems(DATASETS)
         self.dataset.setCurrentText(self.config.value("dataset", "COP30")); form.addRow("在线产品", self.dataset)
@@ -144,8 +157,9 @@ class Plugin:
         self.api_key_link=QLabel('<a href="https://portal.opentopography.org/myopentopo">获取 API Key</a>')
         self.api_key_link.setOpenExternalLinks(True);row.addWidget(self.api_key_link);form.addRow("API Key",row)
         self.api_key.editingFinished.connect(self.save_api_key)
-        self.output = QLineEdit(self.config.value("output", "")); row = QHBoxLayout(); row.addWidget(self.output)
-        self.button(row, "浏览…", self.browse_output); form.addRow("输出 GeoTIFF", row)
+        self.config.remove("output")
+        self.output = QLineEdit(); row = QHBoxLayout(); row.addWidget(self.output)
+        self.button(row, "浏览…", self.browse_output); self.output_label=QLabel("输出 GeoTIFF"); form.addRow(self.output_label, row)
         controls.addLayout(form)
         self.output_modes=QButtonGroup(self.controls)
         self.merge_only=QRadioButton("仅合并瓦片")
@@ -190,6 +204,8 @@ class Plugin:
             field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.dock.setWidget(self.panel_scroll); self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self.source.currentIndexChanged.connect(self.source_changed)
+        self.vector_source.currentIndexChanged.connect(self.vector_source_changed)
+        self.vector_path.editingFinished.connect(self.save_vector_path)
         self.method.currentIndexChanged.connect(self.mode_changed)
         self.folder.editingFinished.connect(self.save_folder)
         self.dock.visibilityChanged.connect(self.visibility)
@@ -197,7 +213,7 @@ class Plugin:
         QgsProject.instance().layersRemoved.connect(self.filter_range_layers)
         self.outline = QgsRubberBand(self.iface.mapCanvas(), QgsWkbTypes.GeometryType.PolygonGeometry)
         self.outline.setColor(QColor(255, 110, 20, 65)); self.outline.setWidth(2)
-        self.source_changed(); self.mode_changed(); self.update_output_options(); self.update_outline()
+        self.source_changed(); self.vector_source_changed(); self.mode_changed(); self.update_output_options(); self.update_outline()
         self.filter_range_layers()
         self.iface.mapCanvas().destinationCrsChanged.connect(self.update_outline)
 
@@ -208,13 +224,33 @@ class Plugin:
         self.resampling.setCurrentIndex(self.resampling.findData(source.resampling))
         self.mode_changed()
 
+    def vector_source_changed(self, *_):
+        source = VECTOR_SOURCES[self.vector_source.currentIndex()]
+        self.vector_path.setText(self.config.value('vectors/' + source.key, source.path))
+
+    def save_vector_path(self):
+        self.config.setValue('vectors/' + self.vector_source.currentData(), self.vector_path.text())
+
+    def browse_vector(self):
+        path, _ = QFileDialog.getOpenFileName(self.dock, '选择矢量数据文件', self.vector_path.text(), '矢量数据 (*.gpkg *.shp)')
+        if path: self.vector_path.setText(path); self.save_vector_path()
+
     def mode_changed(self, *_):
         local = self.method.currentIndex() == 0
-        if not local and self.merge_only.isChecked():self.clip.setChecked(True)
+        vector = self.method.currentIndex() == 2
+        if (not local and self.merge_only.isChecked()) or (vector and self.align_reference.isChecked()):self.clip.setChecked(True)
         self.merge_only.setEnabled(local)
         self.source.setEnabled(local); self.folder.setEnabled(local)
-        self.api_key.setEnabled(not local); self.dataset.setEnabled(not local)
-        self.resampling.setEnabled(not local or not SOURCES[self.source.currentIndex()].categorical)
+        self.vector_source.setEnabled(vector); self.vector_path.setEnabled(vector)
+        self.clip.setEnabled(not vector); self.align_reference.setEnabled(not vector and bool(self.input_raster))
+        multi = local and self.source.currentData() in LAYERS
+        self.datum.setEnabled(local and self.source.currentData() == 'edem')
+        self.output_label.setText('输出 GeoPackage' if vector else ('输出目录' if multi else '输出 GeoTIFF'))
+        self.api_key.setEnabled(not local and not vector); self.dataset.setEnabled(not local and not vector)
+        categorical = local and SOURCES[self.source.currentIndex()].categorical
+        if categorical: self.resampling.setCurrentIndex(self.resampling.findData("near"))
+        elif not local and not self.resampling.isEnabled(): self.resampling.setCurrentIndex(self.resampling.findData("bilinear"))
+        self.resampling.setEnabled(not categorical and not vector)
 
     def save_folder(self):
         self.config.setValue("roots/"+self.source.currentData(), self.folder.text())
@@ -224,9 +260,19 @@ class Plugin:
         if path: self.folder.setText(path); self.save_folder()
 
     def browse_output(self):
-        path, _ = QFileDialog.getSaveFileName(self.dock, "保存 GeoTIFF", self.output.text(), "GeoTIFF (*.tif)",
+        directory = self.config.value('output_browse_directory', '')
+        if self.method.currentIndex() == 0 and self.source.currentData() in LAYERS:
+            path = QFileDialog.getExistingDirectory(self.dock, '选择输出目录', directory)
+            if path:
+                self.output.setText(path)
+                self.config.setValue('output_browse_directory', path); self.config.sync()
+            return
+        vector = self.method.currentIndex() == 2
+        path, _ = QFileDialog.getSaveFileName(self.dock, '保存 GeoPackage' if vector else '保存 GeoTIFF', directory, 'GeoPackage (*.gpkg)' if vector else 'GeoTIFF (*.tif)',
             options=QFileDialog.Option.DontConfirmOverwrite)
-        if path: self.output.setText(path)
+        if path:
+            self.output.setText(path)
+            self.config.setValue('output_browse_directory', str(Path(path).parent)); self.config.sync()
 
     def set_input_raster(self, path):
         self.input_raster=str(path) if path else None
@@ -248,7 +294,7 @@ class Plugin:
             except Exception:
                 pass
         if not available and self.align_reference.isChecked():self.clip.setChecked(True)
-        self.align_reference.setEnabled(available)
+        self.align_reference.setEnabled(available and self.method.currentIndex() != 2)
 
     def filter_range_layers(self, *_):
         current=self.region_layer.currentLayer()
@@ -370,6 +416,14 @@ class Plugin:
             else:bounds=self.bounds()
             self.save_folder()
             output = self.output.text().strip()
+            if self.method.currentIndex() == 2:
+                self.start_vector(bounds, output, preview)
+                return
+            source = SOURCES[self.source.currentIndex()]
+            multi = self.method.currentIndex() == 0 and source.key in LAYERS
+            if multi:
+                self.start_multi(source, bounds, reference, output, preview)
+                return
             overwrite=False
             if not preview:
                 if not output: raise ValueError("请选择输出 GeoTIFF")
@@ -419,6 +473,134 @@ class Plugin:
                                        progress=lambda value: progress(60+value*.4), **options)
                 self.run_staged("在线栅格获取",output,overwrite,work)
         except Exception as exc: QMessageBox.warning(self.dock, "获取错误", str(exc))
+
+    def start_vector(self, bounds, output, preview):
+        if preview: raise ValueError('矢量数据请直接点击“开始获取”')
+        source = VECTOR_SOURCES[self.vector_source.currentIndex()]
+        path = self.vector_path.text().strip()
+        if not output or Path(output).suffix.lower() != '.gpkg': raise ValueError('请选择 GeoPackage 输出文件')
+        if Path(path).resolve() == Path(output).resolve(): raise ValueError('输出不能覆盖源数据')
+        if any(isinstance(layer, QgsVectorLayer) and Path(layer.source().split('|')[0]).resolve() == Path(output).resolve()
+               for layer in QgsProject.instance().mapLayers().values()):
+            raise ValueError('输出已在当前工程中加载，请先移除该图层再替换')
+        overwrite = output_exists(output)
+        if overwrite:
+            answer = QMessageBox.question(self.dock, '替换输出文件', f'输出文件已存在：\n{output}\n是否替换？',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes: return
+        self.save_vector_path(); self.persist()
+        parent = Path(output).parent; parent.mkdir(parents=True, exist_ok=True)
+        stage = tempfile.TemporaryDirectory(prefix='toolbox_pending_', dir=parent)
+        staged = str(Path(stage.name) / Path(output).name)
+        try:
+            self.submit('全球矢量裁剪', lambda cancel, progress: clip_vector(source, path, staged, bounds, cancel, progress),
+                lambda result, error: self.completed_vector(result, error, output, overwrite, source), cleanup=stage.cleanup)
+        except Exception:
+            stage.cleanup(); raise
+
+    def completed_vector(self, staged, error, output, overwrite, source):
+        self.task = None; self.controls.setEnabled(True); self.mode_changed(); self.progress.setRange(0, 100)
+        if error:
+            self.progress_status.setText(error); self.log.appendPlainText(error); return
+        try:
+            publish_output(staged, output, overwrite)
+            layer = QgsVectorLayer(output + '|layername=' + source.key, source.title, 'ogr')
+            if not layer.isValid(): raise ValueError('文件已保存，但 QGIS 无法加载图层')
+            if source.key == 'grit':
+                symbol = QgsLineSymbol.createSimple({'line_color': '35,105,200,255', 'line_width': '0.35'})
+                arrows = QgsMarkerLineSymbolLayer.create({'placement': 'centralpoint', 'rotate': '1'})
+                arrows.setSubSymbol(QgsMarkerSymbol.createSimple({'name': 'filled_arrowhead', 'color': '35,105,200,255', 'outline_color': '35,105,200,255', 'size': '3'}))
+                symbol.appendSymbolLayer(arrows); layer.renderer().setSymbol(symbol)
+            elif source.key == 'gdw':
+                layer.renderer().setSymbol(QgsMarkerSymbol.createSimple({'name': 'star', 'color': '230,30,30,255', 'outline_color': '150,0,0,255', 'size': '3'}))
+            if source.key in ('grit', 'gdw'):
+                message, ok = layer.saveDefaultStyle()
+                if not ok: self.log.appendPlainText('样式未能保存到文件：' + message)
+            QgsProject.instance().addMapLayer(layer)
+            self.log.appendPlainText(f'已保存: {output}'); self.progress.setValue(100); self.progress_status.setText('获取完成')
+        except Exception as exc:
+            self.progress_status.setText('输出保存或加载失败'); self.log.appendPlainText(str(exc))
+
+    def start_multi(self, source, bounds, reference, output, preview):
+        datum = self.datum.currentData()
+        layers = LAYERS[source.key]
+        names = {layer: (f'EDEM_{datum}' if layer == 'EDEM' else layer) + '.tif' for layer in layers}
+        outputs = {layer: str(Path(output)/name) for layer, name in names.items()}
+        overwrite = False
+        if not preview:
+            if not output: raise ValueError('请选择输出目录')
+            if Path(output).exists() and not Path(output).is_dir(): raise ValueError('输出路径不是目录')
+            if self.input_raster and any(Path(p).resolve() == Path(self.input_raster).resolve() for p in outputs.values()):
+                raise ValueError('输出不能覆盖研究区输入栅格')
+            existing = [p for p in outputs.values() if output_exists(p)]
+            if existing:
+                answer = QMessageBox.question(self.dock, '替换输出文件', '以下输出已存在：\n' + '\n'.join(existing) + '\n是否替换？',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                if answer != QMessageBox.StandardButton.Yes: return
+                overwrite = True
+        folder = self.folder.text(); allow_missing = self.merge_only.isChecked()
+        options = dict(bounds=bounds, clip=self.clip.isChecked(), reference=reference)
+        resampling = self.resampling.currentData()
+        self.persist()
+        def checked(result, error):
+            self.task = None; self.controls.setEnabled(True)
+            if error: self.log.appendPlainText(error); return
+            self.log.appendPlainText('\n'.join(result['details']))
+            if preview: return
+            if result['missing'] and not allow_missing:
+                self.log.appendPlainText('存在缺失瓦片，无法完整裁剪。可选择“仅合并瓦片”合并已有瓦片。'); return
+            if any(not paths for paths in result['files'].values()):
+                self.log.appendPlainText('部分图层没有可用瓦片，无法生成完整结果。'); return
+            targets = {Path(p).resolve() for p in outputs.values()}
+            if any(not p.startswith('/vsi') and Path(p).resolve() in targets for paths in result['files'].values() for p in paths):
+                self.log.appendPlainText('输出不能覆盖输入瓦片'); return
+            Path(output).mkdir(parents=True, exist_ok=True)
+            stage = tempfile.TemporaryDirectory(prefix='toolbox_pending_', dir=output)
+            def work(cancel, progress):
+                staged = {}
+                for index, layer in enumerate(layers):
+                    path = str(Path(stage.name)/names[layer])
+                    acquire(result['files'][layer], path, resampling='near' if layer in CATEGORICAL else resampling,
+                        cancel=cancel, progress=lambda value, i=index: progress((i+value/100)*100/len(layers)), **options)
+                    staged[layer] = path
+                return staged
+            try:
+                self.submit('多图层栅格获取', work,
+                    lambda staged, error: self.completed_multi(staged, error, outputs, overwrite), cleanup=stage.cleanup)
+            except Exception:
+                stage.cleanup(); raise
+        self.submit('检查本地瓦片', lambda cancel, progress: collect_multi(source.key, folder, bounds, datum, cancel, progress), checked)
+
+    def completed_multi(self, staged, error, outputs, overwrite):
+        self.task = None; self.controls.setEnabled(True); self.progress.setRange(0, 100)
+        if error:
+            self.progress_status.setText(error); self.log.appendPlainText(error); return
+        canvas = self.iface.mapCanvas(); render = canvas.renderFlag(); matches = []
+        targets = {Path(p).resolve() for p in outputs.values()}
+        for layer in QgsProject.instance().mapLayers().values():
+            if isinstance(layer, QgsRasterLayer) and layer.providerType() == 'gdal' and Path(layer.source().split('|')[0]).resolve() in targets:
+                matches.append((layer, layer.source(), layer.name(), layer.renderer().clone() if layer.renderer() else None))
+        try:
+            if matches:
+                canvas.setRenderFlag(False); canvas.stopRendering()
+                for layer, _, name, _ in matches: layer.setDataSource('', name, 'gdal', False)
+            publish_outputs(staged, outputs, overwrite)
+        except Exception as exc:
+            self.progress_status.setText('输出保存失败'); self.log.appendPlainText(f'输出保存失败，原文件已保留：{exc}'); return
+        finally:
+            for layer, path, name, renderer in matches:
+                layer.setDataSource(path, name, 'gdal', False)
+                if renderer and layer.isValid() and all(1 <= band <= layer.bandCount() for band in renderer.usesBands()): layer.setRenderer(renderer)
+                layer.triggerRepaint()
+            if matches: canvas.setRenderFlag(render); canvas.refresh()
+        loaded = {Path(path).resolve() for _, path, _, _ in matches}
+        for path in outputs.values():
+            if Path(path).resolve() not in loaded:
+                layer = QgsRasterLayer(path, Path(path).stem, 'gdal')
+                if layer.isValid(): QgsProject.instance().addMapLayer(layer)
+                else: self.log.appendPlainText(f'输出已保存，但 QGIS 无法加载: {path}')
+            self.log.appendPlainText(f'已保存: {path}')
+        self.progress.setValue(100); self.progress_status.setText('获取完成')
 
     def run_staged(self,title,output,overwrite,work):
         """Keep the previous output intact while cancellable processing runs."""
@@ -471,9 +653,10 @@ class Plugin:
 
     def persist(self):
         for key, spin in zip(("west", "south", "east", "north"), self.coordinates): self.config.setValue(key, spin.value())
-        for key, value in [("source", self.source.currentData()), ("output", self.output.text()),
+        for key, value in [("source", self.source.currentData()),
+                           ("edem_datum", self.datum.currentData()),
                            ("dataset", self.dataset.currentText()), ("api_key", self.api_key.text()),
-                           ("method", self.method.currentIndex())]: self.config.setValue(key, value)
+                           ("method", self.method.currentIndex()), ("vector_source", self.vector_source.currentData())]: self.config.setValue(key, value)
         for key in ("clip","align_reference","partial","reference"):self.config.remove(key)
         self.config.sync()
 

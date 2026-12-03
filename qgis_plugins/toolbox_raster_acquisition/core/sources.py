@@ -20,6 +20,9 @@ class Source:
 
 _DEM_TILE = "Copernicus_DSM_COG_10_{lat}_00_{lon}_00_DEM"
 SOURCES = [
+    Source("cop_aux", "Copernicus DEM 2024_1 辅助数据", "Copernicus_DEM/2024_1/OTHER", 1, ""),
+    Source("edem", "TanDEM-X 30m EDEM", "TanDEM_EDEM", 1, ""),
+    Source("tdm90", "TanDEM-X 90m DEM", "TanDEM-X_90m_DEM", 1, ""),
     Source("srtm", "SRTM 30m", "SRTM30M/data", 1, "{lat}{lon}.SRTMGL1.hgt.zip"),
     *[Source(f"dem_{version}", f"Copernicus DEM {version}", f"Copernicus_DEM/{version}/DEM", 1,
              _DEM_TILE+"/"+_DEM_TILE+".tif") for version in ("2021_2", "2024_1")],
@@ -28,7 +31,7 @@ SOURCES = [
     Source("worldcover", "ESA WorldCover 2020 v100", "ESA_WorldCover_10m_2020/3deg_cogs", 3,
            "ESA_WorldCover_10m_2020_v100_{lat}{lon}_Map.tif", "near", True),
     Source("jrc", "JRC v1.5 occurrence", "JRC/v1_5/occurrence", 10,
-           "occurrence_{jrc_lon}_{jrc_lat}_v1_5_2024.tif", "near", False, True),
+           "occurrence_{jrc_lon}_{jrc_lat}_v1_5_2024.tif", "bilinear", False, True),
     Source("wsf", "WSF 2019", "WSF", 2, "WSF2019_v1_{x}_{y}.tif", "near", True),
 ]
 

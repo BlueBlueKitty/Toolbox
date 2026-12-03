@@ -8,6 +8,35 @@ from .sources import validate_bounds
 OUTPUT_SUFFIXES=("", ".aux.xml", ".msk", ".ovr")
 
 
+def publish_outputs(staged, outputs, overwrite=False):
+    """Publish a complete set of rasters and roll back the entire set on error."""
+    import os
+    pairs = [(Path(staged[key]), Path(outputs[key])) for key in outputs]
+    if any(not source.is_file() for source, _ in pairs):
+        raise FileNotFoundError('处理结果不完整')
+    if not overwrite and any(output_exists(target) for _, target in pairs):
+        raise FileExistsError('输出已存在，需要确认替换')
+    moved, backups = [], []
+    with tempfile.TemporaryDirectory(prefix='toolbox_replace_', dir=pairs[0][1].parent) as folder:
+        try:
+            for _, target in pairs:
+                for suffix in OUTPUT_SUFFIXES:
+                    old = Path(str(target)+suffix)
+                    if old.exists():
+                        backup = Path(folder)/old.name
+                        os.replace(old, backup); backups.append((backup, old))
+            for source, target in pairs:
+                for suffix in OUTPUT_SUFFIXES:
+                    item = Path(str(source)+suffix)
+                    if item.exists():
+                        destination = Path(str(target)+suffix)
+                        os.replace(item, destination); moved.append(destination)
+        except Exception:
+            for item in reversed(moved): item.unlink(missing_ok=True)
+            for backup, target in reversed(backups): os.replace(backup, target)
+            raise
+
+
 def output_exists(output):
     return any(Path(str(output)+suffix).exists() for suffix in OUTPUT_SUFFIXES)
 

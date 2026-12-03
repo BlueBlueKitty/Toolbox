@@ -8,6 +8,7 @@ from qgis_raster_tools_check import app, Interface, ROOT, WORK, wait
 from qgis.PyQt.QtCore import QSettings, Qt, QPointF, QPoint
 from qgis.PyQt.QtWidgets import QFileDialog, QRadioButton, QLabel, QLineEdit, QPushButton, QMessageBox
 from qgis.PyQt.QtGui import QWheelEvent
+from qgis.PyQt.QtTest import QTest
 from qgis.core import QgsProject, QgsRasterLayer, QgsRectangle
 from osgeo import gdal, osr
 import numpy as np
@@ -36,10 +37,99 @@ class AcquisitionUiCheck(unittest.TestCase):
         self.plugin.unload();self.iface.window.close();self.settings_patch.stop()
         QgsProject.instance().clear();app.processEvents()
 
+    def test_global_vector_acquisition_and_saved_style(self):
+        from qgis.core import QgsVectorLayer
+        self.plugin.method.setCurrentIndex(2)
+        self.assertEqual(self.plugin.output_label.text(), '输出 GeoPackage')
+        self.assertFalse(self.plugin.align_reference.isEnabled())
+        self.plugin.set_bounds((113.8, 22.1, 114.3, 22.6), zoom=False)
+        for key in ('grit', 'gshhs', 'tandem_coast', 'gdw'):
+            self.plugin.vector_source.setCurrentIndex(self.plugin.vector_source.findData(key))
+            if not Path(self.plugin.vector_path.text()).exists(): self.skipTest('global vector sample unavailable')
+            output = self.directory / (key + '.gpkg')
+            self.plugin.output.setText(str(output)); self.plugin.start(); wait(self.plugin)
+            self.assertTrue(output.exists(), self.plugin.log.toPlainText())
+            layer = next(layer for layer in QgsProject.instance().mapLayers().values()
+                         if isinstance(layer, QgsVectorLayer) and layer.source().startswith(str(output)))
+            self.assertGreater(layer.featureCount(), 0)
+            self.assertEqual(layer.crs().authid(), 'EPSG:4326')
+            if key == 'grit':
+                symbol = layer.renderer().symbol()
+                self.assertEqual(symbol.symbolLayerCount(), 2)
+                self.assertEqual(symbol.symbolLayer(1).properties()['placements'], 'CentralPoint')
+                self.assertEqual(symbol.symbolLayer(1).subSymbol().symbolLayer(0).properties()['name'], 'filled_arrowhead')
+                reopened = QgsVectorLayer(str(output) + '|layername=grit', 'reopened', 'ogr')
+                self.assertEqual(reopened.renderer().symbol().symbolLayerCount(), 2)
+            if key == 'gdw':
+                self.assertEqual(layer.renderer().symbol().symbolLayer(0).properties()['name'], 'star')
+
     def test_only_osm_without_basemap_controls(self):
         self.assertEqual(list(BASEMAPS),['OpenStreetMap'])
         self.assertFalse(hasattr(self.plugin,'basemap'))
         self.assertNotIn('添加底图',[button.text() for button in self.plugin.dock.findChildren(QPushButton)])
+
+    def test_output_browse_remembers_directory_without_restoring_output(self):
+        self.settings.setValue('output', str(self.directory/'old.tif'))
+        first = self.directory/'first.tif'
+        with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(first), '')) as browse:
+            self.plugin.browse_output()
+            self.assertEqual(browse.call_args.args[2], '')
+        self.assertEqual(self.plugin.output.text(), str(first))
+        self.plugin.persist(); self.plugin.unload()
+        self.plugin = module.Plugin(self.iface); self.plugin.initGui(); self.plugin.show()
+        self.assertEqual(self.plugin.output.text(), '')
+        self.assertFalse(self.settings.contains('output'))
+        with patch.object(QFileDialog, 'getSaveFileName', return_value=('', '')) as browse:
+            self.plugin.browse_output()
+            self.assertEqual(Path(browse.call_args.args[2]), self.directory)
+        self.plugin.source.setCurrentIndex(self.plugin.source.findData('edem'))
+        selected = self.directory/'results'; selected.mkdir()
+        with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(selected)) as browse:
+            self.plugin.browse_output()
+            self.assertEqual(Path(browse.call_args.args[2]), self.directory)
+        self.plugin.unload()
+        self.plugin = module.Plugin(self.iface); self.plugin.initGui(); self.plugin.show()
+        self.assertEqual(self.plugin.output.text(), '')
+        with patch.object(QFileDialog, 'getExistingDirectory', return_value='') as browse:
+            self.plugin.browse_output()
+            self.assertEqual(Path(browse.call_args.args[2]), selected)
+        self.assertEqual(self.plugin.output.text(), '')
+
+    def test_resampling_uses_product_defaults_and_is_not_saved(self):
+        self.plugin.source.setCurrentIndex(self.plugin.source.findData('srtm'))
+        self.assertEqual(self.plugin.resampling.currentData(), 'bilinear')
+        self.plugin.source.setCurrentIndex(self.plugin.source.findData('jrc'))
+        self.assertEqual(self.plugin.resampling.currentData(), 'bilinear')
+        self.plugin.resampling.setCurrentIndex(self.plugin.resampling.findData('bilinear'))
+        self.plugin.persist()
+        self.assertFalse(self.settings.contains('resampling'))
+        self.plugin.unload()
+        self.plugin = module.Plugin(self.iface); self.plugin.initGui(); self.plugin.show()
+        self.assertEqual(self.plugin.resampling.currentData(), 'bilinear')
+        self.plugin.resampling.setCurrentIndex(self.plugin.resampling.findData('bilinear'))
+        self.plugin.source.setCurrentIndex(self.plugin.source.findData('worldcover'))
+        self.assertEqual(self.plugin.resampling.currentData(), 'near')
+        self.assertFalse(self.plugin.resampling.isEnabled())
+        self.plugin.method.setCurrentIndex(1)
+        self.assertEqual(self.plugin.resampling.currentData(), 'bilinear')
+        self.assertTrue(self.plugin.resampling.isEnabled())
+
+    def test_multilayer_acquisition_with_real_edem(self):
+        root = Path('D:/Global_Data/TanDEM_EDEM')
+        if not (root/'EDEM/TDM1_EDEM_10_N00E006_V01_C.zip').exists():
+            self.skipTest('real EDEM sample unavailable')
+        self.plugin.source.setCurrentIndex(self.plugin.source.findData('edem'))
+        self.plugin.folder.setText(str(root))
+        self.assertEqual(self.plugin.output_label.text(), '输出目录')
+        self.assertEqual(self.plugin.datum.currentData(), 'EGM')
+        self.plugin.output.setText(str(self.directory/'results'))
+        self.plugin.set_bounds((6.1, .1, 6.102, .102), zoom=False)
+        self.plugin.start(); wait(self.plugin)
+        for name in ('EDEM_EGM.tif', 'EDM.tif', 'LCM.tif'):
+            self.assertTrue((self.directory/'results'/name).is_file(), self.plugin.log.toPlainText())
+        lcm = gdal.Open(str(self.directory/'results/LCM.tif'))
+        self.assertEqual(lcm.RasterCount, 2)
+        self.assertEqual(self.plugin.progress_status.text(), '获取完成')
 
     def test_merge_only_is_local_and_online_restores_valid_output_mode(self):
         self.plugin.merge_only.setChecked(True)
@@ -245,6 +335,18 @@ class AcquisitionUiCheck(unittest.TestCase):
         grid=self.plugin.compass_grid
         positions=[grid.getItemPosition(grid.indexOf(spin))[:2] for spin in self.plugin.coordinates]
         self.assertEqual(positions,[(1,0),(2,1),(1,2),(0,1)])
+
+    def test_coordinate_select_all_delete_and_retype(self):
+        for field in self.plugin.coordinates:
+            field.setValue(112.12345678)
+            field.setFocus()
+            editor = field.lineEdit()
+            QTest.keyClick(editor, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+            QTest.keyClick(editor, Qt.Key.Key_Delete)
+            self.assertEqual(field.cleanText(), '')
+            QTest.keyClicks(editor, '12.5')
+            QTest.keyClick(editor, Qt.Key.Key_Return)
+            self.assertEqual(field.value(), 12.5)
 
     def test_wheel_over_unfocused_coordinate_scrolls_panel(self):
         self.iface.window.resize(1100,480);app.processEvents()

@@ -38,6 +38,10 @@ Toolbox 提供五个可独立安装的 QGIS 插件，涵盖 GAMMA 数据转换�
 
 从地图、图层范围、文件、行政区或手动坐标确定研究区。选择本地产品目录，或使用 OpenTopography 在线产品和 API Key。结果可合并瓦片、按研究区裁剪，或对齐到输入栅格的范围和分辨率，输出 GeoTIFF。
 
+选择“本地全球矢量”可按研究区裁剪 GRIT 河网、GSHHS 或 TanDEM-X 海岸线、GDW 大坝，输出 WGS84 GeoPackage。河网以河段中点箭头显示起点到终点方向，大坝显示为红色五角星；可修改各产品的源文件路径。
+
+本地多图层产品支持 Copernicus DEM 2024_1 辅助数据（EDM、FLM、HEM、WBM）、TanDEM-X 30 m EDEM（EDEM、EDM、LCM）和 TanDEM-X 90 m DEM（DEM 及七种辅助图层）。选择输出目录后，每种图层分别保存为 GeoTIFF；EDEM 可选择 EGM2008 或 WGS84 高程基准。分类图层使用最近邻重采样，连续图层使用界面选择的重采样方式。
+
 ![栅格数据获取](imgs/qgis/raster-acquisition.png)
 
 ### 图像分割
