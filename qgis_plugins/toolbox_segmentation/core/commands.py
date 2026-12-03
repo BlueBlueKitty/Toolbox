@@ -1,8 +1,4 @@
-"""统一撤销/重做命令（纯 Python，语义与桌面版 ``src/segmentation/commands.py`` 一致）。
-
-在 QGIS 插件里，这些命令对象由 ``adapters/undo.py`` 包装成 ``QUndoCommand`` 推到
-**标注图层的 undoStack()**，从而与 QGIS 原生矢量编辑共用一条历史。
-"""
+"""纯 Python 的 Mask 补丁与撤销栈。"""
 
 from __future__ import annotations
 
@@ -10,14 +6,10 @@ from typing import Protocol
 
 import numpy as np
 
-from .models import AnnotationRecord
-
-
 class DocumentLike(Protocol):
-    """命令作用的对象：一份 Mask 数组 + 一组标注记录。"""
+    """命令作用的对象：一份 Mask 数组。"""
 
     mask_data: np.ndarray | None
-    annotations: list[AnnotationRecord]
 
 
 class BaseCommand:
@@ -30,85 +22,6 @@ class BaseCommand:
 
     def undo(self, document: DocumentLike) -> None:
         raise NotImplementedError
-
-
-class AddAnnotationCommand(BaseCommand):
-    text = "添加标注"
-
-    def __init__(self, annotation: AnnotationRecord):
-        self.annotation = annotation.clone()
-
-    def redo(self, document: DocumentLike) -> None:
-        document.annotations.append(self.annotation.clone())
-
-    def undo(self, document: DocumentLike) -> None:
-        document.annotations = [
-            item for item in document.annotations if item.id != self.annotation.id
-        ]
-
-
-class DeleteAnnotationCommand(BaseCommand):
-    text = "删除标注"
-
-    def __init__(self, annotation: AnnotationRecord):
-        self.annotation = annotation.clone()
-
-    def redo(self, document: DocumentLike) -> None:
-        document.annotations = [
-            item for item in document.annotations if item.id != self.annotation.id
-        ]
-
-    def undo(self, document: DocumentLike) -> None:
-        document.annotations.append(self.annotation.clone())
-
-
-class UpdateGeometryCommand(BaseCommand):
-    text = "更新几何"
-
-    def __init__(
-        self, annotation_id: str, before: AnnotationRecord, after: AnnotationRecord
-    ):
-        self.annotation_id = annotation_id
-        self.before = before.clone()
-        self.after = after.clone()
-
-    def redo(self, document: DocumentLike) -> None:
-        self._replace(document, self.after)
-
-    def undo(self, document: DocumentLike) -> None:
-        self._replace(document, self.before)
-
-    def _replace(self, document: DocumentLike, value: AnnotationRecord) -> None:
-        document.annotations = [
-            value.clone() if item.id == self.annotation_id else item
-            for item in document.annotations
-        ]
-
-
-class UpdateLabelAssignmentCommand(BaseCommand):
-    text = "更新标签"
-
-    def __init__(self, annotation_id: str, before_label_id: int, after_label_id: int):
-        self.annotation_id = annotation_id
-        self.before_label_id = int(before_label_id)
-        self.after_label_id = int(after_label_id)
-
-    def redo(self, document: DocumentLike) -> None:
-        self._apply(document, self.after_label_id)
-
-    def undo(self, document: DocumentLike) -> None:
-        self._apply(document, self.before_label_id)
-
-    def _apply(self, document: DocumentLike, label_id: int) -> None:
-        updated = []
-        for item in document.annotations:
-            if item.id == self.annotation_id:
-                clone = item.clone()
-                clone.label_id = int(label_id)
-                updated.append(clone)
-            else:
-                updated.append(item)
-        document.annotations = updated
 
 
 class BatchCommand(BaseCommand):

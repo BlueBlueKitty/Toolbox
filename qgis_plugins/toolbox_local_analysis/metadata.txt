@@ -1,5 +1,6 @@
 [general]
 name=Toolbox Local Analysis
+icon=icon.svg
 description=区域直方图与沿线像素分析
 version=0.1.0
 qgisMinimumVersion=4.2

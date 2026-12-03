@@ -1,5 +1,6 @@
 [general]
 name=Toolbox TIFF Boundary
+icon=icon.svg
 description=提取 TIFF 完整影像外框
 version=0.1.0
 qgisMinimumVersion=4.2

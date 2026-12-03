@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 try:
     from qgis.PyQt.QtWidgets import QAction
 except ImportError:  # PyQt6 places QAction in QtGui
     from qgis.PyQt.QtGui import QAction
 
 from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QIcon
 
 from .dock_widget import GammaConverterDockWidget
-from .icons import material_icon
 
 
 class ToolboxGammaConverterPlugin:
@@ -23,7 +25,7 @@ class ToolboxGammaConverterPlugin:
 
     def initGui(self) -> None:
         self.action = QAction(
-            material_icon("\ue55b"),
+            QIcon(str(Path(__file__).with_name("icon.svg"))),
             "GAMMA 文件转换",
             self.iface.mainWindow(),
         )

@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import numpy as np
+import pytest
+from osgeo import gdal
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = ROOT / "qgis_plugins"
@@ -28,7 +30,46 @@ from toolbox_segmentation.core.export import (  # noqa: E402
     yolo_class_map,
 )
 from toolbox_segmentation.core.models import LabelClass  # noqa: E402
+from toolbox_segmentation.core import project_io  # noqa: E402
 from toolbox_segmentation.core.project_io import read_mask_tif, write_mask_tif  # noqa: E402
+
+
+def test_geotiff_export_cleans_up_when_destination_cannot_be_replaced(tmp_path, monkeypatch):
+    destination = tmp_path / "image_mask.tif"
+    destination.write_bytes(b"existing export")
+
+    def reject_replace(source, target):
+        raise PermissionError("destination is locked")
+
+    monkeypatch.setattr(project_io.os, "replace", reject_replace)
+    with pytest.raises(PermissionError, match="destination is locked"):
+        write_mask_tif(destination, np.array([[0, 1]], dtype=np.uint16))
+
+    assert list(tmp_path.iterdir()) == [destination]
+    assert destination.read_bytes() == b"existing export"
+
+
+def test_paletted_geotiff_export_when_tiles_flush_during_write(tmp_path):
+    mask = np.zeros((512, 512), dtype=np.uint16)
+    mask[256:, :] = 1
+    destination = tmp_path / "mask.tif"
+    cache_size = gdal.GetCacheMax()
+    exceptions_enabled = gdal.GetUseExceptions()
+    try:
+        gdal.SetCacheMax(1)
+        gdal.UseExceptions()
+        write_mask_tif(destination, mask, labels=labels())
+    finally:
+        gdal.SetCacheMax(cache_size)
+        if not exceptions_enabled:
+            gdal.DontUseExceptions()
+
+    dataset = gdal.Open(str(destination))
+    band = dataset.GetRasterBand(1)
+    assert band.GetColorInterpretation() == gdal.GCI_PaletteIndex
+    assert band.GetRasterColorTable().GetColorEntry(1)[:3] == (29, 78, 216)
+    assert band.GetNoDataValue() == 0
+    np.testing.assert_array_equal(band.ReadAsArray(), mask)
 
 
 def labels() -> list[LabelClass]:
@@ -204,13 +245,22 @@ def test_mask_alignment_and_palette(tmp_path):
     mask = np.zeros((4,4), dtype=np.uint16)
     mask[1:3,1:3] = 5
     source = tmp_path / "mask.tif"
-    write_mask_tif(source, mask, (0,1,0,4,0,-1), crs.ExportToWkt())
+    mask_labels = [LabelClass(5, "水体", "#1d4ed8"), LabelClass(512, "备用", "#22aa44")]
+    write_mask_tif(source, mask, (0, 1, 0, 4, 0, -1), crs.ExportToWkt(), labels=mask_labels)
+    raster = gdal.Open(str(source))
+    band = raster.GetRasterBand(1)
+    assert band.GetColorInterpretation() == gdal.GCI_PaletteIndex
+    assert band.GetColorTable().GetColorEntry(5)[:3] == (29, 78, 216)
+    assert band.GetColorTable().GetColorEntry(512)[:3] == (34, 170, 68)
+    assert np.array_equal(raster.ReadAsArray(), mask)
+    band = raster = None
     aligned = read_aligned_mask(source,4,4,(1,1,0,4,0,-1),crs.ExportToWkt())
     assert np.all(aligned[1:3,0:2] == 5) and np.count_nonzero(aligned) == 4
     for suffix in ("png", "bmp"):
         destination = tmp_path / f"palette.{suffix}"
-        write_palette_mask(destination, mask, labels())
+        write_palette_mask(destination, mask, mask_labels)
         dataset = gdal.Open(str(destination))
         assert dataset.RasterCount == 1
+        assert dataset.GetRasterBand(1).GetColorTable().GetColorEntry(1)[:3] == (29, 78, 216)
         assert np.count_nonzero(dataset.ReadAsArray()) == 4
         assert Path(str(destination) + ".labels.json").is_file()

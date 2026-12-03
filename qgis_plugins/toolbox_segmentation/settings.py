@@ -22,18 +22,20 @@ DEFAULTS: dict[str, dict[str, str]] = {
         "autosave_interval_seconds": "60",
     },
     "base_image": {
+        "last_path": "",
+    },
+    "comparison": {
+        "floating": "true",
+    },
+    "export": {
         "last_directory": "",
-        "last_filter": "0",
     },
     "mask": {
         "opacity": "0.6",
+        "preview_opacity": "1.0",
     },
     "brush": {
         "radius_px": "10",
-        "rectangle": "false",
-    },
-    "eraser": {
-        "radius_px": "12",
         "rectangle": "false",
     },
     "wand": {
@@ -44,14 +46,6 @@ DEFAULTS: dict[str, dict[str, str]] = {
         "fill_small_holes": "false",
         "fill_all_holes": "false",
         "selection_mode": "single",
-    },
-    "view": {
-        "window_count": "1",
-        "side_by_side": "false",
-    },
-    "ui": {
-        "label_panel_visible": "true",
-        "tool_panel_visible": "true",
     },
 }
 
@@ -64,6 +58,10 @@ MIN_AUTOSAVE_SECONDS = 5
 def settings_path() -> Path:
     """返回用户级设置文件路径（不创建目录）。"""
     return Path.home() / ".toolbox" / SETTINGS_FILE_NAME
+
+
+def comparison_view_floating() -> bool:
+    return load_settings().getboolean("comparison", "floating", fallback=True)
 
 
 def log_file_path() -> Path:
@@ -94,7 +92,7 @@ def append_log_line(message: str, *, level: int = 1, limit_bytes: int = 512_000)
 
 def load_settings() -> ConfigParser:
     """读取设置，缺失的段/键用默认值补齐。"""
-    config = ConfigParser()
+    config = ConfigParser(interpolation=None)
     for section, values in DEFAULTS.items():
         config[section] = dict(values)
     path = settings_path()
@@ -166,6 +164,24 @@ def update_section(section: str, values: Mapping[str, object]) -> None:
     save_settings(config)
 
 
+def last_directory(section: str) -> str:
+    """返回对话框的上次目录，目录失效时从用户主目录开始。"""
+    value = load_settings().get(section, "last_directory")
+    return value if value and Path(value).is_dir() else str(Path.home())
+
+
+def last_base_image_path() -> str:
+    """底图对话框定位到上次文件，文件已移动时定位到原目录。"""
+    value = load_settings().get("base_image", "last_path")
+    if value:
+        path = Path(value)
+        if path.is_file():
+            return value
+        if path.parent.is_dir():
+            return str(path.parent)
+    return str(Path.home())
+
+
 def autosave_interval_ms() -> int:
     """自动保存间隔（毫秒）；关闭时返回 0。"""
     config = load_settings()
@@ -190,6 +206,17 @@ def mask_opacity() -> float:
         value = float(config.get("mask", "opacity", fallback="0.6"))
     except (TypeError, ValueError):
         value = 0.6
+    return max(0.0, min(1.0, value))
+
+
+
+def preview_opacity() -> float:
+    """预览图层的不透明度，独立于正式 Mask。"""
+    config = load_settings()
+    try:
+        value = config.getfloat("mask", "preview_opacity", fallback=1.0)
+    except ValueError:
+        value = 1.0
     return max(0.0, min(1.0, value))
 
 
@@ -220,37 +247,6 @@ def save_brush_settings(radius_px: int, rectangle: bool) -> None:
     radius = max(MIN_BRUSH_RADIUS, min(MAX_BRUSH_RADIUS, int(radius_px)))
     update_section("brush", {"radius_px": radius, "rectangle": str(bool(rectangle)).lower()})
 
-
-def label_panel_visible() -> bool:
-    """标签面板上次是否可见。"""
-    config = load_settings()
-    return _as_bool(config.get("ui", "label_panel_visible", fallback="true"), True)
-
-
-def save_label_panel_visible(visible: bool) -> None:
-    """保存标签面板可见性（只动 ``[ui]`` 段）。"""
-    update_section("ui", {"label_panel_visible": str(bool(visible)).lower()})
-
-
-def tool_panel_visible() -> bool:
-    """参数面板上次是否可见。"""
-    config = load_settings()
-    return _as_bool(config.get("ui", "tool_panel_visible", fallback="true"), True)
-
-
-def save_tool_panel_visible(visible: bool) -> None:
-    update_section("ui", {"tool_panel_visible": str(bool(visible)).lower()})
-
-
-def eraser_settings() -> tuple[int, bool]:
-    """橡皮擦设置（半径可独立于笔刷，真机反馈 #4）。"""
-    config = load_settings()
-    return _radius_and_rectangle(config, "eraser", 12)
-
-
-def save_eraser_settings(radius_px: int, rectangle: bool) -> None:
-    radius = max(MIN_BRUSH_RADIUS, min(MAX_BRUSH_RADIUS, int(radius_px)))
-    update_section("eraser", {"radius_px": radius, "rectangle": str(bool(rectangle)).lower()})
 
 
 def wand_settings() -> tuple[dict[str, object], str]:
@@ -287,22 +283,5 @@ def save_wand_settings(params: dict[str, object], selection_mode: str) -> None:
             "fill_small_holes": str(bool(params.get("fill_small_holes"))).lower(),
             "fill_all_holes": str(bool(params.get("fill_all_holes"))).lower(),
             "selection_mode": "merge" if selection_mode == "merge" else "single",
-        },
-    )
-
-
-def dual_view_visible() -> bool:
-    """并排视图（第二个画布）上次是否开启。"""
-    config = load_settings()
-    return _as_bool(config.get("view", "side_by_side", fallback="false"))
-
-
-def save_dual_view_visible(visible: bool) -> None:
-    """保存并排视图开关；``window_count`` 记下当前窗口数（上限 2，方案 §0.3）。"""
-    update_section(
-        "view",
-        {
-            "side_by_side": str(bool(visible)).lower(),
-            "window_count": "2" if visible else "1",
         },
     )

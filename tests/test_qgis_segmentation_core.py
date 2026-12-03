@@ -39,12 +39,10 @@ from toolbox_segmentation.core import (  # noqa: E402
 from toolbox_segmentation.core import AnnotationRecord  # noqa: E402
 from toolbox_segmentation.core.burn import (  # noqa: E402
     PIXEL_GEOTRANSFORM,
-    clear_label_in_bbox,
     geometry_envelope_pixel_bbox,
     map_to_pixel,
     pixel_to_map,
     rasterize_wkt_into_mask,
-    reburn_wkt,
     rebuild_mask_from_records,
 )
 from toolbox_segmentation.core.project_io import (  # noqa: E402
@@ -270,6 +268,21 @@ def test_component_mask_at_isolates_same_value_patch() -> None:
     assert not (first & second).any()
 
 
+def test_component_window_at_expands_along_diagonal_and_stops_at_image_edge() -> None:
+    from toolbox_segmentation.core.mask_ops import component_window_at
+
+    values = np.zeros((420, 550), dtype=np.uint16)
+    index = np.arange(400)
+    values[index, index + 20] = 3
+    values[380:420, 419:430] = 3
+    values[200:220, 12:20] = 3
+    x, y, pixels = component_window_at(values, 0, 20)
+    assert (x, y, pixels.shape) == (20, 0, (420, 410))
+    expected = component_mask_at(values, 0, 20)
+    assert np.array_equal(pixels, expected[y:y + 420, x:x + 410])
+    assert pixels.sum() == expected.sum()
+
+
 def test_ensure_mask_shape_keeps_top_left() -> None:
     mask = np.ones((4, 4), dtype=np.uint16)
     enlarged = ensure_mask_shape(mask, 6, 6)
@@ -307,44 +320,6 @@ def test_burn_is_overwrite_semantics() -> None:
     assert int((mask == 9).sum()) == 100
 
 
-def test_clear_label_only_touches_that_label() -> None:
-    mask = np.zeros((20, 40), dtype=np.uint16)
-    mask[0:10, 0:10] = 7
-    mask[0:10, 10:20] = 9
-    patch = clear_label_in_bbox(mask, (0, 0, 20, 20), 7)
-    from toolbox_segmentation.core.burn import _apply_patch_in_place
-
-    _apply_patch_in_place(mask, patch)
-    assert int((mask == 7).sum()) == 0
-    assert int((mask == 9).sum()) == 100
-
-
-def test_reburn_moves_geometry_and_clears_old_area() -> None:
-    mask = np.zeros((100, 100), dtype=np.uint16)
-    from toolbox_segmentation.core.burn import _apply_patch_in_place
-
-    _apply_patch_in_place(mask, rasterize_wkt_into_mask(mask, pixel_wkt(10, 10, 40, 40), 3))
-    assert int((mask == 3).sum()) == 900
-
-    patches = reburn_wkt(mask, pixel_wkt(10, 10, 40, 40), pixel_wkt(60, 60, 90, 90), 3, 3)
-    assert len(patches) == 2  # 先清除旧区域，再烧录新几何
-    assert int((mask == 3).sum()) == 900
-    assert int((mask[60:90, 60:90] == 3).sum()) == 900
-    assert int((mask[10:40, 10:40] == 3).sum()) == 0
-
-
-def test_reburn_with_label_change_and_other_labels_untouched() -> None:
-    mask = np.zeros((60, 60), dtype=np.uint16)
-    from toolbox_segmentation.core.burn import _apply_patch_in_place
-
-    _apply_patch_in_place(mask, rasterize_wkt_into_mask(mask, pixel_wkt(0, 0, 20, 20), 3))
-    _apply_patch_in_place(mask, rasterize_wkt_into_mask(mask, pixel_wkt(30, 30, 50, 50), 9))
-    patches = reburn_wkt(mask, pixel_wkt(0, 0, 20, 20), pixel_wkt(0, 0, 20, 20), 3, 9)
-    assert patches
-    assert int((mask == 3).sum()) == 0
-    assert int((mask == 9).sum()) == 400 + 400
-
-
 def test_rebuild_mask_from_records() -> None:
     records = [
         AnnotationRecord.from_rings(3, rectangle_to_polygon(1, 1, 11, 11)),
@@ -353,6 +328,20 @@ def test_rebuild_mask_from_records() -> None:
     mask = rebuild_mask_from_records(40, 40, records)
     assert int((mask == 3).sum()) == 100
     assert int((mask == 5).sum()) == 100
+
+
+def test_polygon_burn_preserves_uint16_labels_and_pixels_outside_geometry() -> None:
+    from toolbox_segmentation.core.burn import _apply_patch_in_place
+
+    mask = np.full((8, 8), 7, dtype=np.uint16)
+    polygon = "POLYGON ((1 1,6 1,6 3,3 3,3 6,1 6,1 1))"
+    patch = rasterize_wkt_into_mask(mask, polygon, 1000)
+    _apply_patch_in_place(mask, patch)
+
+    expected = np.full_like(mask, 7)
+    expected[1:3, 1:6] = 1000
+    expected[3:6, 1:3] = 1000
+    np.testing.assert_array_equal(mask, expected)
 
 
 def test_geometry_envelope_pixel_bbox_expands() -> None:
@@ -565,7 +554,7 @@ def test_sidecar_paths_layout(workdir: Path) -> None:
     paths = sidecar_paths(str(workdir), "研究区.qgz")
     assert paths["dir"].endswith("研究区_segmentation")
     assert paths["mask"].endswith("mask.tif")
-    assert paths["annotations"].endswith("annotations.gpkg")
+    assert "annotations" not in paths
 
 
 def test_state_json_and_autosave_roundtrip(workdir: Path) -> None:

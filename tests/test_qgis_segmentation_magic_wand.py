@@ -133,8 +133,13 @@ def test_roi_helpers() -> None:
         image, (25, 25), MagicWandParams(tolerance=5, similarity_mode="rgb", min_area=1)
     )
     assert result.bbox == (20, 20, 10, 10)
-    assert not touches_roi_border(result, (0, 0, 50, 50)), "区域没贴边却报贴边"
-    assert touches_roi_border(result, (20, 20, 10, 10)), "ROI 与区域完全重合应视为贴边"
+    assert not touches_roi_border(result, (0, 0, 50, 50), image.shape[:2])
+    assert touches_roi_border(result, (20, 20, 10, 10), image.shape[:2])
+
+    image[20:30, :8] = 200
+    edge = run(image, (2, 25), MagicWandParams(tolerance=5, min_area=1))
+    assert not touches_roi_border(edge, (0, 10, 16, 30), image.shape[:2])
+    assert touches_roi_border(edge, (0, 10, 8, 30), image.shape[:2])
 
 
 def test_fill_holes_options() -> None:

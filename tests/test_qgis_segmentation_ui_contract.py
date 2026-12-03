@@ -118,9 +118,8 @@ def test_undo_commands_are_referenced_by_plugin() -> None:
     assert "_COMMAND_REFS" in source
     assert "def keep_command(" in source
     assert "def push_command(" in source
-    burn_source = (PLUGIN / "adapters" / "burn.py").read_text(encoding="utf-8")
-    assert "push_command(" in burn_source, "烧录控制器必须用登记表推命令"
-    assert "isEditCommandActive()" in burn_source, "必须用编辑命令状态屏蔽撤销/重做信号"
+    draw_source = (PLUGIN / "tools" / "draw_tools.py").read_text(encoding="utf-8")
+    assert "push_patches(cache.layer, cache" in draw_source
 
 
 def test_mask_dataset_is_not_tiled() -> None:
@@ -155,9 +154,6 @@ def test_stale_layer_access_is_guarded() -> None:
     assert "def _reset_state(" in plugin_source
     assert "layersRemoved.connect" in plugin_source, "必须监听图层被删"
     assert "cleared.connect" in plugin_source, "必须监听工程被清空"
-    burn_source = (PLUGIN / "adapters" / "burn.py").read_text(encoding="utf-8")
-    disconnect_body = burn_source.split("def disconnect_signals", 1)[1].split("\ndef ", 1)[0]
-    assert "is_alive(self.layer)" in disconnect_body, "断开信号前必须检查图层存活"
     mask_source = (PLUGIN / "adapters" / "mask_cache.py").read_text(encoding="utf-8")
     assert "def is_alive(self)" in mask_source
     assert "def layer_id(self)" in mask_source

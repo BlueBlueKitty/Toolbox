@@ -1,4 +1,4 @@
-"""标签面板（Dock）：标签类别的增删改、配色、快捷键与活动标签。
+"""标签页：标签类别的增删改、配色、快捷键与活动标签。
 
 设计取舍：
 
@@ -15,10 +15,14 @@ from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
-    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -26,7 +30,6 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qgis.gui import QgsDockWidget
 
 from ..core.models import LabelClass
 
@@ -38,28 +41,25 @@ UNKNOWN_COLOR = "#94a3b8"
 def normalize_shortcut(text: str) -> str:
     """快捷键规范化：只保留单个字母/数字，其它一律清空。"""
     candidate = "".join(str(text or "").split())
-    if len(candidate) != 1:
+    if len(candidate) != 1 or not candidate.isascii() or not candidate.isalnum():
         return ""
     return candidate.upper() if candidate.isalpha() else candidate
 
 
-class LabelPanel(QgsDockWidget):
+class LabelPanel(QWidget):
     """标签管理面板。"""
 
     labelsChanged = pyqtSignal()
     valueChangeRequested = pyqtSignal(int, int)
     activeLabelChanged = pyqtSignal(int)
-    brushRadiusChanged = pyqtSignal(int)
-    brushFootprintChanged = pyqtSignal(bool)  # True = 矩形足迹
 
     def __init__(self, parent=None) -> None:
-        super().__init__("图像分割 · 标签", parent)
+        super().__init__(parent)
         self.setObjectName("ToolboxSegmentationLabelPanel")
         self._active_id = 0
         self._rebuilding = False
 
-        container = QWidget(self)
-        layout = QVBoxLayout(container)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
 
@@ -67,34 +67,7 @@ class LabelPanel(QgsDockWidget):
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
 
-        # ---- 笔刷 / 橡皮擦 工具选项（Phase 7：以前只能靠 [ ] 键，太隐蔽）----
-        tools_title = QLabel("<b>笔刷 / 橡皮擦</b>")
-        layout.addWidget(tools_title)
-        tools_row = QHBoxLayout()
-        tools_row.addWidget(QLabel("半径"))
-        self.radius_spin = QSpinBox(container)
-        self.radius_spin.setRange(1, 400)
-        self.radius_spin.setSingleStep(1)
-        self.radius_spin.setSuffix(" px")
-        self.radius_spin.setToolTip(
-            "笔刷/橡皮擦足迹半径（图像像素，1-400）。\n"
-            "工具激活时也可用 [ 与 ] 键快速增减。"
-        )
-        tools_row.addWidget(self.radius_spin)
-        self.footprint_combo = QComboBox(container)
-        self.footprint_combo.addItems(["圆形足迹", "矩形足迹"])
-        self.footprint_combo.setToolTip("足迹形状：圆形（默认）或矩形（桌面版的「矩形样式」）")
-        tools_row.addWidget(self.footprint_combo)
-        tools_row.addStretch(1)
-        layout.addLayout(tools_row)
-        tools_hint = QLabel("激活笔刷/橡皮擦后拖动即可；Esc 取消本笔，[ / ] 调半径")
-        tools_hint.setWordWrap(True)
-        layout.addWidget(tools_hint)
-
-        self.radius_spin.valueChanged.connect(self._on_radius_changed)
-        self.footprint_combo.currentIndexChanged.connect(self._on_footprint_changed)
-
-        self.table = QTableWidget(0, len(COLUMNS), container)
+        self.table = QTableWidget(0, len(COLUMNS), self)
         self.table.setHorizontalHeaderLabels(list(COLUMNS))
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -103,51 +76,22 @@ class LabelPanel(QgsDockWidget):
         header.setSectionResizeMode(COLUMN_NAME, QHeaderView.ResizeMode.Stretch)
         for column in (COLUMN_ID, COLUMN_COLOR, COLUMN_SHORTCUT, COLUMN_VISIBLE):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.currentCellChanged.connect(self._on_current_cell_changed)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         layout.addWidget(self.table, 1)
 
         buttons = QHBoxLayout()
-        self.add_button = QPushButton("新增类别", container)
+        self.add_button = QPushButton("新增", self)
+        self.edit_button = QPushButton("编辑", self)
+        self.remove_button = QPushButton("删除", self)
         self.add_button.clicked.connect(self._on_add)
-        self.value_button = QPushButton("修改类别值", container)
-        self.value_button.clicked.connect(self._change_value)
-        buttons.addWidget(self.value_button)
-        self.remove_button = QPushButton("删除选中", container)
+        self.edit_button.clicked.connect(self._on_edit)
         self.remove_button.clicked.connect(self._on_remove)
-        self.activate_button = QPushButton("设为活动", container)
-        self.activate_button.clicked.connect(self._on_activate)
-        for button in (self.add_button, self.remove_button, self.activate_button):
+        for button in (self.add_button, self.edit_button, self.remove_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
-
-        self.setWidget(container)
-        self.setAllowedAreas(
-            Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
-        )
-
-    # ------------------------------------------------------------------ 工具选项
-    def set_brush_settings(self, radius_px: int, rectangle: bool) -> None:
-        """外部（ini 载入 / [ ] 快捷键 / 工具切换）同步到控件，不反向发信号。"""
-        self._rebuilding = True
-        try:
-            self.radius_spin.setValue(int(radius_px))
-            self.footprint_combo.setCurrentIndex(1 if rectangle else 0)
-        finally:
-            self._rebuilding = False
-
-    def brush_settings(self) -> tuple[int, bool]:
-        return int(self.radius_spin.value()), self.footprint_combo.currentIndex() == 1
-
-    def _on_radius_changed(self, value: int) -> None:
-        if self._rebuilding:
-            return
-        self.brushRadiusChanged.emit(int(value))
-
-    def _on_footprint_changed(self, index: int) -> None:
-        if self._rebuilding:
-            return
-        self.brushFootprintChanged.emit(index == 1)
+        self._update_buttons()
 
     # ------------------------------------------------------------------ 数据
     def set_labels(self, labels: list[LabelClass], active_id: int | None = None) -> None:
@@ -157,8 +101,8 @@ class LabelPanel(QgsDockWidget):
             self.table.setRowCount(0)
             for label in labels:
                 self._append_row(label, active=label.id == active_id)
-            if active_id is not None:
-                self._active_id = int(active_id)
+            self._active_id = int(active_id or 0)
+            self._select_active_row()
         finally:
             self._rebuilding = False
         self._update_buttons()
@@ -179,6 +123,7 @@ class LabelPanel(QgsDockWidget):
                     color=self._color(row),
                     shortcut=normalize_shortcut(self._text(row, COLUMN_SHORTCUT)),
                     visible=self._visible(row),
+                    locked=bool(self.table.item(row, COLUMN_ID).data(Qt.ItemDataRole.UserRole + 1)),
                 )
             )
         return result
@@ -193,9 +138,17 @@ class LabelPanel(QgsDockWidget):
         try:
             for row in range(self.table.rowCount()):
                 self._mark_active(row, self._row_id(row) == self._active_id)
+            self._select_active_row()
         finally:
             self._rebuilding = False
         self._update_buttons()
+
+    def _select_active_row(self) -> None:
+        for row in range(self.table.rowCount()):
+            if self._row_id(row) == self._active_id:
+                if self.table.currentRow() != row:
+                    self.table.setCurrentCell(row, COLUMN_NAME)
+                return
 
     def selected_id(self) -> int | None:
         row = self.table.currentRow()
@@ -209,14 +162,17 @@ class LabelPanel(QgsDockWidget):
         self.table.insertRow(row)
 
         id_item = QTableWidgetItem(str(int(label.id)))
+        id_item.setData(Qt.ItemDataRole.UserRole, int(label.id))
+        id_item.setData(Qt.ItemDataRole.UserRole + 1, label.locked)
+        id_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         id_item.setFlags(
-            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable
+            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         )
         self.table.setItem(row, COLUMN_ID, id_item)
 
         self.table.setItem(row, COLUMN_NAME, QTableWidgetItem(str(label.name)))
 
-        color_item = QTableWidgetItem(str(label.color))
+        color_item = QTableWidgetItem()
         color_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         self.table.setItem(row, COLUMN_COLOR, color_item)
         # 颜色用**单元格控件**画：QTableWidgetItem 的背景会被选中高亮覆盖，
@@ -253,21 +209,21 @@ class LabelPanel(QgsDockWidget):
         font.setBold(active)
         item.setFont(font)
         item.setToolTip("当前活动标签" if active else "")
+        id_item = self.table.item(row, COLUMN_ID)
+        id_item.setFont(font)
+        label_id = self._row_id(row)
+        id_item.setText(f"▸ {label_id}" if active else str(label_id))
 
     def _row_id(self, row: int) -> int | None:
-        text = self._text(row, COLUMN_ID)
-        try:
-            value = int(text)
-        except (TypeError, ValueError):
-            return None
-        return value if 0 <= value <= 65535 else None
+        item = self.table.item(row, COLUMN_ID) if row >= 0 else None
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
 
     def _text(self, row: int, column: int) -> str:
         item = self.table.item(row, column)
         return item.text().strip() if item is not None else ""
 
     def _color(self, row: int) -> str:
-        """读颜色：优先读单元格控件上的属性，回退到表格项文本。"""
+        """读颜色：优先读单元格控件上的属性，回退到表格项数据。"""
         widget = self.table.cellWidget(row, COLUMN_COLOR)
         if widget is not None:
             stored = str(widget.property("colorValue") or "")
@@ -277,7 +233,7 @@ class LabelPanel(QgsDockWidget):
         item = self.table.item(row, COLUMN_COLOR)
         if item is None:
             return UNKNOWN_COLOR
-        stored = str(item.data(Qt.ItemDataRole.UserRole) or item.text() or "")
+        stored = str(item.data(Qt.ItemDataRole.UserRole) or "")
         color = QColor(stored)
         return color.name() if color.isValid() else UNKNOWN_COLOR
 
@@ -290,19 +246,17 @@ class LabelPanel(QgsDockWidget):
         """把按钮画成颜色块（自带边框，选中行也不会被覆盖）。"""
         valid = QColor(color)
         fill = valid.name() if valid.isValid() else UNKNOWN_COLOR
-        text_color = "#ffffff" if QColor(fill).lightness() < 140 else "#1f2937"
         button.setStyleSheet(
             f"QPushButton {{ background-color: {fill}; border: 1px solid #64748b;"
-            f" border-radius: 3px; color: {text_color}; font-size: 10px; }}"
+            f" border-radius: 3px; }}"
         )
         button.setText("")
 
     def _set_color(self, row: int, color: QColor) -> None:
-        """设置某行颜色（同时更新单元格控件与表格项文本）。"""
+        """设置某行颜色（同时更新颜色块与表格项数据）。"""
         item = self.table.item(row, COLUMN_COLOR)
         if item is not None:
             item.setData(Qt.ItemDataRole.UserRole, color.name())
-            item.setText(color.name())
         widget = self.table.cellWidget(row, COLUMN_COLOR)
         if widget is not None:
             widget.setProperty("colorValue", color.name())
@@ -321,6 +275,7 @@ class LabelPanel(QgsDockWidget):
         )
         if row < 0:
             return
+        self.table.setCurrentCell(row, COLUMN_COLOR)
         current = QColor(self._color(row))
         chosen = QColorDialog.getColor(
             current if current.isValid() else QColor(UNKNOWN_COLOR), self, "选择类别颜色"
@@ -342,6 +297,9 @@ class LabelPanel(QgsDockWidget):
         self.labelsChanged.emit()
 
     def _on_cell_double_clicked(self, row: int, column: int) -> None:
+        if column == COLUMN_ID:
+            self._on_edit()
+            return
         if column != COLUMN_COLOR:
             return
         current = QColor(self._color(row))
@@ -357,62 +315,126 @@ class LabelPanel(QgsDockWidget):
             self._rebuilding = False
         self.labelsChanged.emit()
 
+    def _on_current_cell_changed(self, row, _column, _previous_row, _previous_column):
+        if self._rebuilding:
+            return
+        self._update_buttons()
+        label_id = self._row_id(row)
+        if label_id is not None and label_id != self._active_id:
+            self.set_active_id(label_id)
+            self.activeLabelChanged.emit(label_id)
+
     def _on_add(self) -> None:
-        used = {label.id for label in self.labels()} | getattr(self, "reserved_ids", set())
+        labels = self.labels()
+        used = {label.id for label in labels} | getattr(self, "reserved_ids", set())
         candidate = next((value for value in range(1, 65536) if value not in used), None)
         if candidate is None:
             return
-        palette = ["#1d4ed8", "#dc2626", "#16a34a", "#f59e0b", "#7c3aed", "#0891b2"]
+        shortcuts = {label.shortcut for label in labels}
         label = LabelClass(
             id=candidate,
             name=f"类别 {candidate}",
             color=QColor.fromHsv((candidate * 137) % 360, 190, 220).name(),
-            shortcut=str(candidate) if candidate <= 9 else "",
+            shortcut=str(candidate) if candidate <= 9 and str(candidate) not in shortcuts else "",
         )
-        self._rebuilding = True
-        try:
-            row = self._append_row(label, active=False)
-            self.table.setCurrentCell(row, COLUMN_NAME)
-        finally:
-            self._rebuilding = False
-        self.labelsChanged.emit()
+        created = self._edit_dialog(label, creating=True)
+        if created is not None:
+            self.set_labels([*labels, created], created.id)
+            self.labelsChanged.emit()
 
-    def _change_value(self):
-        from qgis.PyQt.QtWidgets import QInputDialog
-        old = self.selected_id()
+    def _on_edit(self) -> None:
+        selected = self.selected_id()
+        old = next((label for label in self.labels() if label.id == selected), None)
         if old is None:
             return
-        new, ok = QInputDialog.getInt(self, "修改类别值", "新值（同步更新 Mask 和标注）：", old, 1, 65535)
-        if ok and new != old:
-            self.valueChangeRequested.emit(old, new)
-
-    def _on_remove(self) -> None:
-        row = self.table.currentRow()
-        if row < 0:
+        updated = self._edit_dialog(old)
+        if updated is None:
             return
-        removed_id = self._row_id(row)
-        self._rebuilding = True
-        try:
-            self.table.removeRow(row)
-        finally:
-            self._rebuilding = False
-        if removed_id == self._active_id:
-            remaining = self.labels()
-            self._active_id = remaining[0].id if remaining else 0
+        if updated.id != old.id:
+            self.valueChangeRequested.emit(old.id, updated.id)
+            if self.selected_id() != updated.id:
+                return
+        labels = [updated if label.id == updated.id else label for label in self.labels()]
+        self.set_labels(labels, updated.id)
         self.labelsChanged.emit()
 
-    def _on_activate(self) -> None:
-        row = self.table.currentRow()
-        if row < 0:
-            return
-        label_id = self._row_id(row)
+    def _edit_dialog(self, label: LabelClass, *, creating: bool = False) -> LabelClass | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("新增标签" if creating else "编辑标签")
+        form = QFormLayout(dialog)
+        value = QSpinBox(dialog)
+        value.setRange(1, 65535)
+        value.setValue(label.id)
+        name = QLineEdit(label.name, dialog)
+        shortcut = QLineEdit(label.shortcut, dialog)
+        shortcut.setMaxLength(1)
+        color = QColor(label.color)
+        swatch = QPushButton(dialog)
+        self._paint_swatch(swatch, color.name())
+
+        def choose_color():
+            nonlocal color
+            chosen = QColorDialog.getColor(color, dialog, "选择标签颜色")
+            if chosen.isValid():
+                color = chosen
+                self._paint_swatch(swatch, color.name())
+
+        swatch.clicked.connect(choose_color)
+        form.addRow("标签值", value)
+        form.addRow("名称", name)
+        form.addRow("颜色", swatch)
+        form.addRow("快捷键", shortcut)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dialog,
+        )
+        form.addRow(buttons)
+        others = [other for other in self.labels() if creating or other.id != label.id]
+        used_ids = {other.id for other in others} | getattr(self, "reserved_ids", set())
+
+        def validate():
+            key = normalize_shortcut(shortcut.text())
+            if (creating or value.value() != label.id) and value.value() in used_ids:
+                message = "标签值已被标签或 Mask 使用"
+            elif not name.text().strip() or any(other.name.casefold() == name.text().strip().casefold() for other in others):
+                message = "请输入唯一的标签名称"
+            elif any(other.color.casefold() == color.name() for other in others):
+                message = "请选择唯一的标签颜色"
+            elif (shortcut.text() and not key) or (key and any(other.shortcut == key for other in others)):
+                message = "请输入唯一的单个字母或数字作为快捷键，或留空"
+            else:
+                dialog.accept()
+                return
+            QMessageBox.warning(dialog, "标签设置", message)
+
+        buttons.accepted.connect(validate)
+        buttons.rejected.connect(dialog.reject)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return LabelClass(
+            value.value(), name.text().strip(), color.name(),
+            normalize_shortcut(shortcut.text()), label.visible, label.locked,
+        )
+
+    def _on_remove(self) -> None:
+        label_id = self.selected_id()
+        labels = self.labels()
         if label_id is None:
             return
-        self.set_active_id(label_id)
-        self.activeLabelChanged.emit(label_id)
+        label = next(label for label in labels if label.id == label_id)
+        if QMessageBox.question(
+            self, "删除标签",
+            f"确定删除标签“{label.name}”（值 {label.id}）吗？\nMask 中该值的像素会保留。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        row = self.table.currentRow()
+        labels = [other for other in labels if other.id != label_id]
+        self.set_labels(labels, labels[min(row, len(labels) - 1)].id if labels else None)
+        self.labelsChanged.emit()
 
     def _update_buttons(self) -> None:
-        has_rows = self.table.rowCount() > 0
-        has_selection = self.table.currentRow() >= 0
-        self.remove_button.setEnabled(has_rows and has_selection)
-        self.activate_button.setEnabled(has_selection)
+        has_selection = self.selected_id() is not None
+        self.edit_button.setEnabled(has_selection)
+        self.remove_button.setEnabled(has_selection)

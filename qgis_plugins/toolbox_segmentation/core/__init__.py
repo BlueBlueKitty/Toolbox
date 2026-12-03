@@ -12,11 +12,7 @@
 from .commands import (
     BatchCommand,
     CommandStack,
-    DeleteAnnotationCommand,
-    AddAnnotationCommand,
     MaskPatchCommand,
-    UpdateGeometryCommand,
-    UpdateLabelAssignmentCommand,
 )
 from .geometry import (
     affected_bbox_from_records,
@@ -43,19 +39,15 @@ from .models import (
 )
 
 __all__ = [
-    "AddAnnotationCommand",
     "AnnotationRecord",
     "BatchCommand",
     "CommandStack",
     "DEFAULT_LABELS",
-    "DeleteAnnotationCommand",
     "LabelClass",
     "LabelStore",
     "MagicWandParams",
     "MaskPatch",
     "MaskPatchCommand",
-    "UpdateGeometryCommand",
-    "UpdateLabelAssignmentCommand",
     "affected_bbox_from_records",
     "bbox_intersects",
     "colorize_mask",

@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Iterable
 
 import numpy as np
@@ -19,7 +18,6 @@ from qgis.PyQt.QtGui import QUndoCommand
 
 from ..core.models import MaskPatch
 
-_DEBUG = bool(os.environ.get("TOOLBOX_SEG_DEBUG"))
 
 # ---------------------------------------------------------------------------
 # 命令引用登记表（**必须**，否则命令会被 Python GC 回收）
@@ -33,6 +31,8 @@ _COMMAND_REFS: dict[str, list[QUndoCommand]] = {}
 
 
 def _layer_key(layer) -> str:
+    if isinstance(layer, str):
+        return layer
     try:
         return str(layer.id())
     except Exception:  # pragma: no cover - 兜底
@@ -62,11 +62,6 @@ def push_command(layer, command: QUndoCommand) -> bool:
     keep_command(layer, command)
     stack.push(command)
     return True
-
-
-def _debug(message: str) -> None:
-    if _DEBUG:
-        print(f"[undo] {message}", flush=True)
 
 
 class MaskPatchCommand(QUndoCommand):
@@ -114,59 +109,6 @@ class PatchBatchCommand(QUndoCommand):
 
     def count(self) -> int:
         return len(self._children)
-
-
-class FeatureBurnCommand(QUndoCommand):
-    """一条要素的"烧录状态"变化：像素补丁 + 控制器的烧录快照。
-
-    把快照的更新放进命令的 redo/undo 里，撤销/重做时快照才会与像素、几何保持一致
-    （否则撤销之后控制器会以为要素还处于已烧录状态）。
-    """
-
-    def __init__(
-        self,
-        controller,
-        feature_id: int,
-        old_state: tuple[str, int] | None,
-        new_state: tuple[str, int] | None,
-        patches: list[MaskPatch],
-        text: str = "烧录标注",
-    ) -> None:
-        super().__init__(text)
-        self._controller = controller
-        self._cache = controller.cache
-        self._feature_id = int(feature_id)
-        self._old_state = old_state
-        self._new_state = new_state
-        self._patches = [
-            MaskPatch(patch.bbox, patch.before, patch.after)
-            for patch in patches
-            if patch is not None and not patch.is_empty()
-        ]
-
-    @property
-    def patch_count(self) -> int:
-        return len(self._patches)
-
-    def undo(self) -> None:  # noqa: D102 - Qt 接口
-        _debug(
-            f"FeatureBurnCommand.undo fid={self._feature_id} patches={len(self._patches)} "
-            f"before_sum={sum(int(np.count_nonzero(p.before)) for p in self._patches if p.before is not None)}"
-        )
-        for patch in reversed(self._patches):
-            self._cache.apply_patch(patch.bbox, patch.before)
-        self._cache.flush()
-        self._controller.set_burned_state(self._feature_id, self._old_state)
-
-    def redo(self) -> None:  # noqa: D102 - Qt 接口
-        _debug(
-            f"FeatureBurnCommand.redo fid={self._feature_id} patches={len(self._patches)} "
-            f"after_sum={sum(int(np.count_nonzero(p.after)) for p in self._patches if p.after is not None)}"
-        )
-        for patch in self._patches:
-            self._cache.apply_patch(patch.bbox, patch.after)
-        self._cache.flush()
-        self._controller.set_burned_state(self._feature_id, self._new_state)
 
 
 def push_patches(

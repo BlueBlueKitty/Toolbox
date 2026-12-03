@@ -4,14 +4,10 @@
 （由 tests/test_qgis_segmentation_ui_contract.py 强制）。
 """
 
-from .annotation_layer import AnnotationLayer
-from .burn import BurnController
 from .mask_cache import MaskCache
 from .undo import MaskPatchCommand, push_patches
 
 __all__ = [
-    "AnnotationLayer",
-    "BurnController",
     "MaskCache",
     "MaskPatchCommand",
     "push_patches",

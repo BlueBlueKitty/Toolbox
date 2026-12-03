@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 from qgis.PyQt.QtCore import Qt, QObject, QEvent, QTimer
-from qgis.PyQt.QtGui import QAction, QColor
+from qgis.PyQt.QtGui import QAction, QColor, QIcon
 from qgis.PyQt.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QDockWidget, QDoubleSpinBox,
     QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QScrollBar, QSizePolicy, QVBoxLayout, QWidget)
@@ -10,7 +10,6 @@ from qgis.core import (QgsApplication, QgsCoordinateReferenceSystem, QgsCoordina
     QgsGeometry, QgsProject, QgsRasterLayer, QgsRectangle, QgsVectorLayer, QgsWkbTypes)
 from qgis.gui import QgsMapLayerComboBox, QgsRubberBand
 from .runtime import Capture, Task, settings
-from .icons import material_icon
 from .maps import add_basemap, geometry_bounds, is_basemap
 from .admin_dialog import AdministrativeRegionDialog
 from .core.sources import SOURCES, collect, validate_bounds, wgs84_extent
@@ -57,7 +56,11 @@ class Plugin:
         self.config = settings("raster_acquisition")
 
     def initGui(self):
-        self.action = QAction(material_icon("download"), "栅格数据获取", self.iface.mainWindow())
+        self.action = QAction(
+            QIcon(str(Path(__file__).with_name("icon.svg"))),
+            "栅格数据获取",
+            self.iface.mainWindow(),
+        )
         self.action.triggered.connect(self.show)
         self.iface.addPluginToRasterMenu("Toolbox", self.action); self.iface.addToolBarIcon(self.action)
 

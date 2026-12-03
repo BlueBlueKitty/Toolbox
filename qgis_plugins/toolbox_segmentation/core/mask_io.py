@@ -37,6 +37,11 @@ def read_aligned_mask(path, width, height, geotransform, crs_wkt):
     return clean.ReadAsArray()
 
 
+def label_rgba(color: str) -> tuple[int, int, int, int]:
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+
+
 def write_palette_mask(path, mask, labels):
     """PNG/BMP 使用稳定类别索引，另写映射，避免丢失原类别值。"""
     import json
@@ -51,8 +56,7 @@ def write_palette_mask(path, mask, labels):
     for index, value in enumerate(values, 1):
         indexed[mask == value] = index
         label = lookup.get(value)
-        color = (label.color if label else "#94a3b8").lstrip("#")
-        palette.SetColorEntry(index, tuple(int(color[i:i+2], 16) for i in (0,2,4)) + (255,))
+        palette.SetColorEntry(index, label_rgba(label.color if label else "#94a3b8"))
         mapping[index] = {"value": value, "name": label.name if label else str(value)}
     image = gdal.GetDriverByName("MEM").Create("", mask.shape[1], mask.shape[0], 1, gdal.GDT_Byte)
     image.GetRasterBand(1).WriteArray(indexed)

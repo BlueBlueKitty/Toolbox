@@ -168,9 +168,8 @@ def grow_region(
     prepared = prepare_image(image, params)
     height, width = prepared.shape[:2]
     seed_x, seed_y = int(seed[0]), int(seed[1])
-    empty = np.zeros((height, width), dtype=bool)
     if not (0 <= seed_x < width and 0 <= seed_y < height):
-        return empty
+        return np.zeros((height, width), dtype=bool)
     threshold = effective_threshold(params)
     connectivity = int(params.connectivity or 8)
     if backend is not None:
@@ -212,7 +211,7 @@ def run(
         offset_x, offset_y = x0, y0
 
     region = grow_region(window, (seed_x - offset_x, seed_y - offset_y), params, backend=backend)
-    area = int(region.sum())
+    area = int(np.count_nonzero(region))
     if area <= 0:
         return WandResult(seed, (0, 0, 0, 0), np.zeros((1, 1), dtype=np.uint8), params=params)
     if area < int(params.min_area):
@@ -226,20 +225,24 @@ def run(
             params=params,
         )
 
-    rows, cols = np.where(region)
-    y0, y1 = int(rows.min()), int(rows.max())
-    x0, x1 = int(cols.min()), int(cols.max())
+    # 只找包含前景的行和列，避免为每个选中像素分配坐标。
+    rows = np.flatnonzero(region.any(axis=1))
+    cols = np.flatnonzero(region.any(axis=0))
+    y0, y1 = int(rows[0]), int(rows[-1])
+    x0, x1 = int(cols[0]), int(cols[-1])
     local = region[y0:y1 + 1, x0:x1 + 1].astype(np.uint8)
     if params.fill_all_holes:
         local = fill_all_holes(local)
     elif params.fill_small_holes:
         local = fill_small_holes(local, int(params.min_area))
     bbox = (offset_x + x0, offset_y + y0, local.shape[1], local.shape[0])
-    pixel_area = int(local.sum()) if simplify_bbox else area
+    pixel_area = area
+    if simplify_bbox and (params.fill_all_holes or params.fill_small_holes):
+        pixel_area = int(np.count_nonzero(local))
     return WandResult(
         seed=seed,
         bbox=bbox,
-        mask=local.astype(np.uint8),
+        mask=local,
         pixel_area=pixel_area,
         params=params,
     )
@@ -260,15 +263,22 @@ def roi_around_seed(
     return x0, y0, max(0, x1 - x0), max(0, y1 - y0)
 
 
-def touches_roi_border(result: WandResult, roi: tuple[int, int, int, int]) -> bool:
-    """结果是否贴到 ROI 边界（贴边说明需要扩大 ROI 重算）。"""
+def touches_roi_border(
+    result: WandResult,
+    roi: tuple[int, int, int, int],
+    image_shape: tuple[int, int],
+) -> bool:
+    """结果是否触及仍有图像像素可供扩张的 ROI 边界。"""
     if result.is_empty():
         return False
     roi_x, roi_y, roi_width, roi_height = (int(value) for value in roi)
     x, y, width, height = result.bbox
+    image_height, image_width = image_shape
+    roi_right = roi_x + roi_width
+    roi_bottom = roi_y + roi_height
     return (
-        x <= roi_x
-        or y <= roi_y
-        or x + width >= roi_x + roi_width
-        or y + height >= roi_y + roi_height
+        (roi_x > 0 and x <= roi_x)
+        or (roi_y > 0 and y <= roi_y)
+        or (roi_right < image_width and x + width >= roi_right)
+        or (roi_bottom < image_height and y + height >= roi_bottom)
     )

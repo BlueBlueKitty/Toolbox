@@ -7,8 +7,6 @@
   ``gdal.RasterizeLayer`` 直接栅格化 —— 因此不需要手工做坐标换算，地理参考与虚拟参考都适用；
 * 纯像素空间的测试可以直接用 ``geotransform=(0, 1, 0, 0, 0, 1)``（此时地图坐标 == 像素坐标）。
 
-"重烧录"语义（编辑既有要素时）：在**旧几何范围内、只清除像素值等于该要素原标签**的区域，
-再烧录新几何 —— 不会误伤其他标签，也不会擦掉背景之外的其它分类。
 """
 
 from __future__ import annotations
@@ -138,16 +136,15 @@ def memory_vector_driver():
     raise RuntimeError("OGR 缺少内存矢量驱动（MEM/Memory）")
 
 
-def _rasterize_wkt(
+def _rasterize_coverage(
     wkt: str,
-    label_id: int,
     bbox: tuple[int, int, int, int],
     geotransform: tuple[float, float, float, float, float, float],
     all_touched: bool,
 ) -> np.ndarray:
-    """把一个几何按 ``label_id`` 栅格化到 bbox 大小的 uint16 窗口。"""
+    """将几何栅格化为窗口内的布尔覆盖范围。"""
     x0, y0, width, height = (int(value) for value in bbox)
-    dataset = memory_raster_driver().Create("", width, height, 1, gdal.GDT_UInt16)
+    dataset = memory_raster_driver().Create("", width, height, 1, gdal.GDT_Byte)
     try:
         dataset.SetGeoTransform(window_geotransform(geotransform, x0, y0))
         srs = osr.SpatialReference()
@@ -156,109 +153,23 @@ def _rasterize_wkt(
         memory = memory_vector_driver().CreateDataSource("burn")
         try:
             layer = memory.CreateLayer("burn", srs, ogr.wkbPolygon)
-            layer.CreateField(ogr.FieldDefn("label_id", ogr.OFTInteger))
             geometry = ogr.CreateGeometryFromWkt(wkt)
             if geometry is None or geometry.IsEmpty():
-                return np.zeros((height, width), dtype=np.uint16)
+                return np.zeros((height, width), dtype=bool)
             feature = ogr.Feature(layer.GetLayerDefn())
-            feature.SetField("label_id", int(label_id))
             feature.SetGeometry(geometry)
             layer.CreateFeature(feature)
-            options = ["ATTRIBUTE=label_id"]
+            options = []
             if all_touched:
                 options.append("ALL_TOUCHED=TRUE")
-            gdal.RasterizeLayer(dataset, [1], layer, options=options)
+            gdal.RasterizeLayer(dataset, [1], layer, burn_values=[1], options=options)
         finally:
             memory = None
         band = dataset.GetRasterBand(1)
-        return band.ReadAsArray().astype(np.uint16)
+        # The Byte raster contains only 0 and 1, so no conversion copy is needed.
+        return band.ReadAsArray().view(np.bool_)
     finally:
         dataset = None
-
-
-def rasterize_wkt_window(
-    wkt: str,
-    label_id: int,
-    bbox: tuple[int, int, int, int],
-    geotransform: tuple[float, float, float, float, float, float] = PIXEL_GEOTRANSFORM,
-    *,
-    all_touched: bool = False,
-) -> np.ndarray:
-    """把几何栅格化到指定像素窗口，返回该窗口的 uint16 数组（0 = 未覆盖）。"""
-    return _rasterize_wkt(wkt, label_id, bbox, geotransform, all_touched)
-
-
-def union_bbox(
-    first: tuple[int, int, int, int] | None, second: tuple[int, int, int, int] | None
-) -> tuple[int, int, int, int] | None:
-    """两个 (x, y, w, h) 的并集包围盒。"""
-    boxes = [box for box in (first, second) if box is not None]
-    if not boxes:
-        return None
-    x0 = min(box[0] for box in boxes)
-    y0 = min(box[1] for box in boxes)
-    x1 = max(box[0] + box[2] for box in boxes)
-    y1 = max(box[1] + box[3] for box in boxes)
-    return x0, y0, x1 - x0, y1 - y0
-
-
-def compute_feature_patches(
-    mask: np.ndarray,
-    old_wkt: str | None,
-    old_label_id: int,
-    new_wkt: str | None,
-    new_label_id: int,
-    geotransform: tuple[float, float, float, float, float, float] = PIXEL_GEOTRANSFORM,
-    *,
-    all_touched: bool = False,
-) -> list[MaskPatch]:
-    """计算"要素从旧状态变到新状态"的 Mask 补丁，**不修改 mask**。
-
-    * ``old_wkt is None`` → 新增要素（只烧录）
-    * ``new_wkt is None`` → 删除要素（只清除该标签的旧区域）
-    * 两者都有 → 清除旧标签区域 + 烧录新几何，合并成**一个**覆盖并集包围盒的补丁
-
-    只复制并集包围盒这一小块（而不是整幅 Mask），因此大图上也很便宜。
-    """
-    if old_wkt is None and new_wkt is None:
-        return []
-    height, width = mask.shape
-    bbox_old = (
-        geometry_envelope_pixel_bbox(old_wkt, geotransform) if old_wkt else None
-    )
-    bbox_new = (
-        geometry_envelope_pixel_bbox(new_wkt, geotransform) if new_wkt else None
-    )
-    raw_union = union_bbox(bbox_old, bbox_new)
-    if raw_union is None:
-        return []
-    union = _clip_bbox(raw_union, height, width)
-    if union is None:
-        return []
-    x0, y0, box_width, box_height = union
-    before = mask[y0:y0 + box_height, x0:x0 + box_width].copy()
-    after = before.copy()
-
-    if bbox_old is not None:
-        ox0, oy0, old_width, old_height = bbox_old
-        local_x0 = max(ox0 - x0, 0)
-        local_y0 = max(oy0 - y0, 0)
-        local_x1 = min(ox0 - x0 + old_width, box_width)
-        local_y1 = min(oy0 - y0 + old_height, box_height)
-        if local_x1 > local_x0 and local_y1 > local_y0:
-            region = after[local_y0:local_y1, local_x0:local_x1]
-            # 只清除"像素值等于该要素原标签"的地方，不碰其他标签与背景
-            region[region == int(old_label_id)] = 0
-
-    if new_wkt:
-        burned = _rasterize_wkt(new_wkt, new_label_id, union, geotransform, all_touched)
-        overlap = burned > 0
-        if overlap.any():
-            after[overlap] = burned[overlap]
-
-    if np.array_equal(before, after):
-        return []
-    return [MaskPatch(union, before, after)]
 
 
 def rasterize_wkt_into_mask(
@@ -282,63 +193,11 @@ def rasterize_wkt_into_mask(
         return MaskPatch((0, 0, 0, 0), None, None)
     x0, y0, box_width, box_height = bbox
     before = mask[y0:y0 + box_height, x0:x0 + box_width].copy()
-    burned = _rasterize_wkt(wkt, label_id, bbox, geotransform, all_touched)
     after = before.copy()
-    overlap = burned > 0
-    if not overlap.any():
-        return MaskPatch(bbox, before, before.copy())
-    after[overlap] = burned[overlap]
+    if label_id > 0:
+        covered = _rasterize_coverage(wkt, bbox, geotransform, all_touched)
+        np.copyto(after, np.uint16(min(int(label_id), 65535)), where=covered)
     return MaskPatch(bbox, before, after)
-
-
-def clear_label_in_bbox(
-    mask: np.ndarray, bbox: tuple[int, int, int, int], label_id: int
-) -> MaskPatch:
-    """清除 bbox 内像素值等于 ``label_id`` 的区域（只动这个标签，不碰别的）。"""
-    height, width = mask.shape
-    clipped = _clip_bbox(bbox, height, width)
-    if clipped is None:
-        return MaskPatch((0, 0, 0, 0), None, None)
-    x0, y0, box_width, box_height = clipped
-    before = mask[y0:y0 + box_height, x0:x0 + box_width].copy()
-    after = before.copy()
-    target = after == int(label_id)
-    if not target.any():
-        return MaskPatch(clipped, before, before.copy())
-    after[target] = 0
-    return MaskPatch(clipped, before, after)
-
-
-def reburn_wkt(
-    mask: np.ndarray,
-    old_wkt: str | None,
-    new_wkt: str,
-    old_label_id: int,
-    new_label_id: int,
-    geotransform: tuple[float, float, float, float, float, float] = PIXEL_GEOTRANSFORM,
-    *,
-    all_touched: bool = False,
-) -> list[MaskPatch]:
-    """要素被编辑/改标签后的"撤销旧烧录 + 重新烧录"，返回需要作为一个批次提交的补丁列表。
-
-    旧区域的清除范围严格限制为"旧几何包围盒内、像素值等于旧标签"的像素，
-    因此不会破坏其他标签，也不会破坏手工笔刷在别处画的内容。
-    """
-    patches: list[MaskPatch] = []
-    if old_wkt:
-        old_bbox = geometry_envelope_pixel_bbox(old_wkt, geotransform)
-        if old_bbox is not None:
-            clear_patch = clear_label_in_bbox(mask, old_bbox, old_label_id)
-            if not clear_patch.is_empty() and not clear_patch.equal():
-                _apply_patch_in_place(mask, clear_patch)
-                patches.append(clear_patch)
-    burn_patch = rasterize_wkt_into_mask(
-        mask, new_wkt, new_label_id, geotransform, all_touched=all_touched
-    )
-    if not burn_patch.is_empty() and not burn_patch.equal():
-        _apply_patch_in_place(mask, burn_patch)
-        patches.append(burn_patch)
-    return patches
 
 
 def _apply_patch_in_place(mask: np.ndarray, patch: MaskPatch) -> None:

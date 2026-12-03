@@ -1,19 +1,4 @@
-"""绘制工具：矩形与多边形（支持"按下左键拖动连续绘制"）。
-
-与桌面版一致：画出来的图形**直接成为标注要素**，再经由 ``BurnController`` 自动烧录进 Mask
-（所以撤销是一次 Ctrl+Z 同时回退几何与像素，与原生数字化工具完全一致的路径）。
-
-为了走同一条链路，提交时使用 QGIS 的编辑命令宏：
-
-    layer.beginEditCommand("画矩形")   # = undoStack()->beginMacro()
-    layer.addFeature(feature)         # 触发 featureAdded → 烧录（并入同一个宏）
-    layer.endEditCommand()
-
-多边形支持两种画法（都体现在同一个工具里）：
-
-* **按下左键拖动 = 连续绘制**（freehand）：移动过程中按最小像素间距采点；
-* 单击-单击-单击 + **双击/右键/回车** 结束：逐点勾画（与 QGIS 原生做法一致）。
-"""
+"""矩形、多边形绘制草稿，提交时直接栅格化到 Mask。"""
 
 from __future__ import annotations
 
@@ -21,12 +6,12 @@ import math
 
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QColor
-from qgis.core import Qgis, QgsFeature, QgsGeometry, QgsPointXY, QgsWkbTypes
+from qgis.core import Qgis, QgsGeometry, QgsPointXY
 from qgis.gui import QgsMapTool, QgsRubberBand
 
 from ..adapters.crs_utils import transform_point
-from ..core.burn import map_to_pixel, pixel_to_map
-from ..core.models import utc_now_iso
+from ..adapters.undo import push_patches
+from ..core.burn import map_to_pixel, rasterize_wkt_into_mask
 
 PREVIEW_COLOR = "#ff8c00"
 MIN_FREEHAND_DISTANCE_PX = 2.0   # 连续绘制时的最小采点间距（图像像素）
@@ -46,31 +31,28 @@ class _BaseDrawTool(QgsMapTool):
         self.setCursor(Qt.CursorShape.CrossCursor)
 
     # ------------------------------------------------------------------ 坐标
-    def _layer_crs(self):
-        """标注图层的 CRS：采集到的点一律先换算到它，预览与提交才不会偏。"""
-        annotation = self.context.annotation_layer
-        layer = annotation.layer if annotation is not None else None
-        return layer.crs() if layer is not None else None
-
     def _convert(self, point: QgsPointXY) -> QgsPointXY:
-        """画布坐标 → 标注图层坐标。"""
-        return transform_point(point, self.context.canvas_crs(), self._layer_crs())
+        """把画布坐标变换到 Mask 栅格的坐标系。"""
+        return transform_point(point, self.context.canvas_crs(), self.context.mask_crs())
 
     # ------------------------------------------------------------------ 预览
     def _ensure_rubber(self) -> QgsRubberBand:
         if self._rubber is None:
             band = QgsRubberBand(self.canvas, Qgis.GeometryType.Polygon)
-            color = self.context.active_label_color()
-            band.setColor(QColor(color.red(), color.green(), color.blue(), 90))
-            band.setStrokeColor(QColor(color.red(), color.green(), color.blue(), 230))
             band.setWidth(2)
             self._rubber = band
+            self.refresh_preview_color()
         return self._rubber
+
+    def refresh_preview_color(self) -> None:
+        if self._rubber is not None:
+            color = self.context.active_label_color()
+            self._rubber.setFillColor(QColor(color.red(), color.green(), color.blue(), 90))
+            self._rubber.setStrokeColor(QColor(color.red(), color.green(), color.blue(), 230))
 
     def _preview_geometry(self, geometry):
         """把几何加进预览（带图层 → 由 QGIS 换算 CRS 显示）。"""
-        annotation = self.context.annotation_layer
-        layer = annotation.layer if annotation is not None else None
+        layer = self.context.mask_cache.layer
         band = self._ensure_rubber()
         if not geometry.isNull():
             band.addGeometry(geometry, layer)
@@ -88,12 +70,12 @@ class _BaseDrawTool(QgsMapTool):
         return [[float(point.x()), float(point.y())] for point in points]
 
     def commit_polygon(self, points: list[QgsPointXY], text: str | None = None) -> int:
-        """把一串地图坐标点作为面要素提交（自动烧录进 Mask）。"""
+        """把绘制的面栅格化为一次可撤销的 Mask 编辑。"""
         if len(points) < 3:
             self.context.notify("至少需要 3 个点", level=2)
             return 0
-        annotation = self.context.annotation_layer
-        if annotation is None:
+        cache = self.context.mask_cache
+        if cache is None:
             self.context.notify("请先初始化分割图层", level=2)
             return 0
         label_id = int(self.context.active_label_id())
@@ -107,34 +89,9 @@ class _BaseDrawTool(QgsMapTool):
         )
         if geometry.isEmpty():
             return 0
-        layer = annotation.layer
-        feature = QgsFeature(layer.fields())
-        feature.setGeometry(geometry)
-        attributes = [None] * len(layer.fields())
-        label_index = annotation.label_field_index
-        if label_index >= 0:
-            attributes[label_index] = int(label_id)
-        name_index = annotation.field_index("label")
-        if name_index >= 0:
-            label = self.context.label_name(label_id)
-            attributes[name_index] = label
-        source_index = annotation.field_index("source_tool")
-        if source_index >= 0:
-            attributes[source_index] = self.tool_name
-        area_index = annotation.field_index("pixel_area")
-        if area_index >= 0:
-            attributes[area_index] = float(geometry.area())
-        updated_index = annotation.field_index("updated_at")
-        if updated_index >= 0:
-            attributes[updated_index] = utc_now_iso()
-        feature.setAttributes(attributes)
-
-        layer.beginEditCommand(text or self.command_text)
-        ok = layer.addFeature(feature)
-        layer.endEditCommand()
+        patch = rasterize_wkt_into_mask(cache.mask, geometry.asWkt(), label_id, cache.geotransform)
         self.clear_preview()
-        if not ok:
-            self.context.notify("要素创建失败", level=2)
+        if not push_patches(cache.layer, cache, [patch], text or self.command_text):
             return 0
         self.context.notify(
             f"已绘制 {self.command_text}（标签 {label_id}），可用 Ctrl+Z 撤销", level=1

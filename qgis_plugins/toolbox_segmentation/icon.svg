@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Adapted from Google Material Icons crop_square, with three mask classes. -->
+  <path fill="#4e7fa3" fill-rule="evenodd"
+        d="M19 19V5H5V19ZM19 3Q21 3 21 5V19Q21 21 19 21H5Q3 21 3 19V5Q3 3 5 3Z"/>
+  <path fill="#298b77" d="M6.5 6.5H14L9.5 11.5H6.5Z"/>
+  <path fill="#9067c6" d="M15.8 6.5H17.5V12.8L11 11.9Z"/>
+  <path fill="#c4762c" d="M6.5 13H9.5L17.5 14.3V17.5H6.5Z"/>
+</svg>

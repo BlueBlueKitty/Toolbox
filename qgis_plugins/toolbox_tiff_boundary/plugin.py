@@ -1,13 +1,13 @@
 """QGIS TIFF footprint dialog."""
+from pathlib import Path
+
 from qgis.PyQt.QtCore import QSettings
-from qgis.PyQt.QtGui import QAction
+from qgis.PyQt.QtGui import QAction, QIcon
 from qgis.PyQt.QtWidgets import (QCheckBox, QDialog, QFileDialog, QFormLayout,
     QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QVBoxLayout)
 from qgis.core import QgsMapLayerProxyModel, QgsProject, QgsVectorLayer
 from qgis.gui import QgsMapLayerComboBox
 from .core.boundary import export_boundary
-from .icons import material_icon
-from pathlib import Path
 
 
 class Plugin:
@@ -17,7 +17,11 @@ class Plugin:
         self.config = QSettings(str(folder/"qgis_tiff_boundary.ini"), QSettings.Format.IniFormat)
 
     def initGui(self):
-        self.action = QAction(material_icon("polyline"), "TIFF 边界转矢量", self.iface.mainWindow())
+        self.action = QAction(
+            QIcon(str(Path(__file__).with_name("icon.svg"))),
+            "TIFF 边界转矢量",
+            self.iface.mainWindow(),
+        )
         self.action.triggered.connect(self.show)
         self.iface.addPluginToRasterMenu("Toolbox", self.action); self.iface.addToolBarIcon(self.action)
 

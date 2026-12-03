@@ -1,13 +1,14 @@
 """Native QGIS raster analysis dock; no raster renderer is embedded."""
+from pathlib import Path
+
 from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QAction, QColor
+from qgis.PyQt.QtGui import QAction, QColor, QIcon
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFormLayout,
     QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QProgressBar, QVBoxLayout, QWidget, QMessageBox)
 from qgis.core import (QgsApplication, QgsCoordinateTransform, QgsGeometry, QgsMapLayerProxyModel,
                        QgsPointXY, QgsProject, QgsWkbTypes)
 from qgis.gui import QgsMapLayerComboBox, QgsVertexMarker, QgsRubberBand
 from .runtime import Capture, Task, settings
-from .icons import material_icon
 from .core.analysis import region, profile
 
 
@@ -37,7 +38,11 @@ class Plugin:
         self.config = settings("local_analysis")
 
     def initGui(self):
-        self.action = QAction(material_icon("bar_chart"), "图像局部分析", self.iface.mainWindow())
+        self.action = QAction(
+            QIcon(str(Path(__file__).with_name("icon.svg"))),
+            "图像局部分析",
+            self.iface.mainWindow(),
+        )
         self.action.triggered.connect(self.show)
         self.iface.addPluginToRasterMenu("Toolbox", self.action)
         self.iface.addToolBarIcon(self.action)

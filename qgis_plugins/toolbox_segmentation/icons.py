@@ -25,9 +25,10 @@ from qgis.PyQt.QtGui import (
 
 #: 图标名 → Material Icons 连字名（全部经渲染核对，见 spikes/probe_icons.py）
 ICONS: dict[str, str] = {
-    "toolbar_collapse": "unfold_less",
-    "toolbar_expand": "unfold_more",
-    "select": "select_all",
+    "sidebar": "view_sidebar",
+    "undo": "undo",
+    "redo": "redo",
+    "select": "ads_click",
     "magic_wand": "auto_fix_high",       # 带星魔法棒
     "brush": "brush",                    # 笔刷
     "eraser": "ink_eraser",              # 橡皮擦
@@ -35,16 +36,15 @@ ICONS: dict[str, str] = {
     "polygon": "gesture",                # 多边形
     "freehand": "gesture",               # 连续绘制
     "save": "save",                      # 保存工程
+    "open_project": "folder_open",
     "save_results": "save_alt",          # 保存分割成果
     "import_mask": "grid_on",             # 导入 Mask
-    "export": "download",                # 导出
+    "export": "ios_share",                # 导出
     "import_export": "ios_share",        # 导入 / 导出菜单
     "import_image": "image",             # 导入底图/图像
     "export_vector": "polyline",         # 导出矢量
     "export_dataset": "dataset",         # 导出数据集
     "restore": "restore",                # 恢复分割结果
-    "label_panel": "label",              # 标签面板
-    "tool_panel": "tune",                # 参数面板
     "compare": "open_in_new",            # 独立并排窗口
     "confirm": "check",                  # 确认预览
     "cancel": "close",                   # 取消预览
@@ -53,7 +53,7 @@ ICONS: dict[str, str] = {
     "layers": "layers",
     "cat_brush": "brush",
     "cat_eraser": "ink_eraser",
-    "category": "category",              # 类别/标签
+    "pixel_info": "category",            # 像素信息
     "visibility": "visibility",
     "clear_mask": "delete_sweep",
     "add": "add",
@@ -155,6 +155,8 @@ def material_pixmap(glyph: str, *, size: int = 32, color: str = "#455A64") -> QP
 
 def icon(glyph_key: str, *, color: str = "#455A64") -> QIcon:
     """按工具名渲染图标，并应用桌面版对应工具的旋转角度。"""
+    if glyph_key == "workspace":
+        return QIcon(str(Path(__file__).with_name("icon.svg")))
     pixmap = material_pixmap(ICONS.get(glyph_key, glyph_key), color=color)
     # 与桌面版绘制工具栏使用同一方向，标签面板的笔刷图标无需旋转。
     rotation = {"magic_wand": -90, "brush": 90}.get(glyph_key, 0)

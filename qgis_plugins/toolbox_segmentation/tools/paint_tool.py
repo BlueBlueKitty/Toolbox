@@ -24,13 +24,15 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QTimer, Qt
 from qgis.PyQt.QtGui import QColor
 from qgis.core import Qgis, QgsPointXY
 from qgis.gui import QgsMapTool, QgsRubberBand
 
 from ..adapters.undo import MaskPatchCommand, push_command
 from ..adapters.crs_utils import transform_point
+from ..adapters.qt_utils import is_alive
 from ..core.burn import map_to_pixel
 from ..core.models import MaskPatch
 
@@ -59,26 +61,62 @@ class PaintTool(QgsMapTool):
         self.canvas = canvas
         self.context = context
         self.erase = bool(erase)
-        # 笔刷与橡皮擦**各自独立**的半径/足迹（真机反馈 #4）
-        if self.erase:
-            self.radius_px = int(getattr(context, "eraser_radius_px", 12))
-            self.rectangle = bool(getattr(context, "eraser_rectangle", False))
-        else:
-            self.radius_px = int(getattr(context, "brush_radius_px", 10))
-            self.rectangle = bool(getattr(context, "brush_rectangle", False))
+        self.radius_px = int(getattr(context, "brush_radius_px", 10))
+        self.rectangle = bool(getattr(context, "brush_rectangle", False))
         self._session: dict | None = None
-        self._stamp_count = 0
+        self._restore_canvas_cache = False
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(32)
+        self._flush_timer.timeout.connect(self._flush_stroke)
+        self._stamp_settings = None
+        self._stamp = None
         self._footprint: QgsRubberBand | None = None
+        self._footprint_canvas = None
+        self._paused_preview_canvases = []
+        self._footprint_timer = QTimer(self, singleShot=True, interval=16)
+        self._footprint_timer.timeout.connect(self._flush_footprint)
+        self._pending_footprint = None
         self._last_point = None
         self.setCursor(Qt.CursorShape.CrossCursor)
 
     # ------------------------------------------------------------------ 足迹
-    def _ensure_footprint(self) -> QgsRubberBand:
+    def _ensure_footprint(self, canvas) -> QgsRubberBand:
+        if self._footprint_canvas is not canvas:
+            self._delete_footprint()
         if self._footprint is None:
-            band = QgsRubberBand(self.canvas, Qgis.GeometryType.Polygon)
+            band = QgsRubberBand(canvas, Qgis.GeometryType.Polygon)
             band.setWidth(1)
             self._footprint = band
+            self._footprint_canvas = canvas
         return self._footprint
+
+    def clear_footprint(self) -> None:
+        self._footprint_timer.stop()
+        self._pending_footprint = None
+        self._delete_footprint()
+
+    def _delete_footprint(self) -> None:
+        if self._footprint is not None and not sip.isdeleted(self._footprint):
+            sip.delete(self._footprint)
+        self._footprint = self._footprint_canvas = None
+
+    def queue_footprint(self, point, *, canvas=None) -> None:
+        """Coalesce pointer events while keeping stroke sampling independent."""
+        canvas = self.canvas if canvas is None else canvas
+        if self._footprint_canvas is not canvas or not self._footprint_timer.isActive():
+            self._pending_footprint = None
+            self.update_footprint(point, canvas=canvas)
+            self._footprint_timer.start()
+        else:
+            self._pending_footprint = (point, canvas)
+
+    def _flush_footprint(self) -> None:
+        if self._pending_footprint is not None:
+            point, canvas = self._pending_footprint
+            self._pending_footprint = None
+            self.update_footprint(point, canvas=canvas)
+            self._footprint_timer.start()
 
     def _footprint_color(self) -> QColor:
         """笔刷 = 活动标签颜色；橡皮擦 = 白色描边（真机反馈 #7）。"""
@@ -90,24 +128,26 @@ class PaintTool(QgsMapTool):
 
     def refresh_footprint(self) -> None:
         """参数被面板/滚轮改过之后重画足迹（沿用最后一次鼠标位置）。"""
-        self.update_footprint(self._last_point)
+        if self._footprint_canvas is not None:
+            self.update_footprint(self._last_point, canvas=self._footprint_canvas)
 
-    def update_footprint(self, point: QgsPointXY | None) -> None:
+    def update_footprint(self, point: QgsPointXY | None, *, canvas=None) -> None:
         """在光标处显示足迹（半径按图像像素换算成地图单位）。
 
         足迹在**栅格 CRS** 里构造，再交给画布按 CRS 换算显示（``addGeometry(geom, layer)``），
         这样工程 CRS 与影像 CRS 不一致时足迹也不会偏。
         """
-        band = self._ensure_footprint()
-        band.reset(Qgis.GeometryType.Polygon)
-        if point is None:
-            return
         cache = self.context.mask_cache
-        if cache is None:
+        if point is None or cache is None:
+            self.clear_footprint()
             return
+        canvas = self.canvas if canvas is None else canvas
+        self._last_point = point
+        band = self._ensure_footprint(canvas)
+        band.reset(Qgis.GeometryType.Polygon)
         band.setColor(self._footprint_color())
         point = transform_point(
-            point, self.context.canvas_crs(), self.context.mask_crs()
+            point, canvas.mapSettings().destinationCrs(), self.context.mask_crs()
         )
         geotransform = cache.geotransform
         pixel_size = abs(float(geotransform[1])) or 1.0
@@ -140,7 +180,7 @@ class PaintTool(QgsMapTool):
 
     def canvasMoveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         self._last_point = event.mapPoint()
-        self.update_footprint(self._last_point)
+        self.queue_footprint(self._last_point)
         if self._session is None:
             return
         if not (event.buttons() & Qt.MouseButton.LeftButton):
@@ -150,6 +190,8 @@ class PaintTool(QgsMapTool):
     def canvasReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        if self._session is not None:
+            self.paint_map_point(event.mapPoint())
         painted = self.end_stroke()
         if painted:
             self.context.notify(
@@ -204,20 +246,32 @@ class PaintTool(QgsMapTool):
         self.set_radius(self.radius_px + (change if delta > 0 else -change))
         event.accept()  # 消费掉，避免同时缩放画布
 
+    def activate(self) -> None:
+        super().activate()
+        if self.context.mask_cache is not None:
+            self._paused_preview_canvases = self.context.pause_mask_preview_jobs(self.canvas)
+        self._restore_canvas_cache = not self.canvas.isCachingEnabled()
+        if self._restore_canvas_cache:
+            # 只重绘修改的 Mask，拖动时复用底图及其他图层的画布缓存。
+            self.canvas.setCachingEnabled(True)
+
     def deactivate(self) -> None:  # noqa: D102 - Qt 接口
         self.cancel_stroke()
-        if self._footprint is not None:
-            self._footprint.reset(Qgis.GeometryType.Polygon)
+        self.clear_footprint()
+        for canvas in self._paused_preview_canvases:
+            if is_alive(canvas):
+                canvas.setPreviewJobsEnabled(True)
+        self._paused_preview_canvases.clear()
+        if self._restore_canvas_cache:
+            self.canvas.setCachingEnabled(False)
+            self._restore_canvas_cache = False
         super().deactivate()
 
     # ------------------------------------------------------------------ 会话
     def set_radius(self, radius: int) -> int:
-        """设置半径（图像像素）：写回**本工具**（笔刷或橡皮擦）的参数。"""
+        """设置半径（图像像素）：写回笔刷和橡皮擦共用的参数。"""
         self.radius_px = int(max(MIN_RADIUS_PX, min(MAX_RADIUS_PX, int(radius))))
-        if self.erase:
-            self.context.set_eraser_radius(self.radius_px)
-        else:
-            self.context.set_brush_radius(self.radius_px)
+        self.radius_px = self.context.set_brush_radius(self.radius_px)
         self.context.notify(
             f"{'橡皮擦' if self.erase else '笔刷'}半径：{self.radius_px} 像素", level=1
         )
@@ -225,21 +279,18 @@ class PaintTool(QgsMapTool):
         return self.radius_px
 
     def set_footprint(self, rectangle: bool) -> bool:
-        """切换圆形/矩形足迹（同步到对应工具的设置）。"""
+        """切换圆形/矩形足迹（同步到共用设置）。"""
         self.rectangle = bool(rectangle)
-        if self.erase:
-            self.context.set_eraser_footprint(self.rectangle)
-        else:
-            self.context.set_brush_footprint(self.rectangle)
+        self.context.set_brush_footprint(self.rectangle)
         self.refresh_footprint()
         return self.rectangle
 
     def begin_stroke(self) -> None:
         """开始一笔（清空上一次会话）。"""
-        self._session = {"stamps": [], "painted": 0}
+        self._session = {"stamps": [], "painted": 0, "last_pixel": None}
 
     def paint_map_point(self, point: QgsPointXY) -> int:
-        """按地图坐标盖章（先把画布坐标换算到栅格 CRS，再换算成像素）。"""
+        """把地图位置转换到像素坐标，并补齐本笔相邻采样点之间的轨迹。"""
         cache = self.context.mask_cache
         if cache is None:
             return 0
@@ -247,7 +298,40 @@ class PaintTool(QgsMapTool):
             point, self.context.canvas_crs(), self.context.mask_crs()
         )
         col, row = map_to_pixel(point.x(), point.y(), cache.geotransform)
-        return self.paint_at_pixel(int(math.floor(col)), int(math.floor(row)))
+        pixel = math.floor(col), math.floor(row)
+        if self._session is None:
+            self.begin_stroke()
+        previous = self._session["last_pixel"]
+        self._session["last_pixel"] = pixel
+        if previous is None or previous == pixel:
+            return self.paint_at_pixel(*pixel)
+
+        radius = max(MIN_RADIUS_PX, int(self.radius_px))
+        # 画布可能远大于 Mask。只沿能让足迹覆盖图像的线段插值。
+        dx, dy = pixel[0] - previous[0], pixel[1] - previous[1]
+        start, end = 0.0, 1.0
+        for origin, delta, size in zip(previous, (dx, dy), (cache.width, cache.height)):
+            lower, upper = -radius, size - 1 + radius
+            if not delta:
+                if not lower <= origin <= upper:
+                    return 0
+                continue
+            first, last = sorted(((lower - origin) / delta, (upper - origin) / delta))
+            start, end = max(start, first), min(end, last)
+            if start > end:
+                return 0
+
+        distance = math.hypot(dx, dy) * (end - start)
+        steps = max(1, math.ceil(distance / radius))
+        written = 0
+        # 起点已经盖过章。若从图像边缘进入，则保留裁剪后的第一个点。
+        for step in range(0 if start > 0 else 1, steps + 1):
+            fraction = start + (end - start) * step / steps
+            written += self.paint_at_pixel(
+                round(previous[0] + dx * fraction),
+                round(previous[1] + dy * fraction),
+            )
+        return written
 
     def paint_at_pixel(self, pixel_x: int, pixel_y: int) -> int:
         """在像素位置盖一次足迹；返回本次新写入的像素数。"""
@@ -261,7 +345,11 @@ class PaintTool(QgsMapTool):
             self.context.notify("请先选择一个活动标签", level=2)
             return 0
 
-        stamp = stamp_shape(self.radius_px, self.rectangle)
+        settings = self.radius_px, self.rectangle
+        if settings != self._stamp_settings:
+            self._stamp = stamp_shape(*settings)
+            self._stamp_settings = settings
+        stamp = self._stamp
         size = stamp.shape[0]
         radius = size // 2
         x0 = int(pixel_x) - radius
@@ -284,23 +372,33 @@ class PaintTool(QgsMapTool):
             return 0
         after[window_stamp] = np.uint16(value)
         cache.apply_patch(bbox, after)
-        self._stamp_count += 1
-        if self._stamp_count % 2 == 0:  # 节流刷新，拖动更顺滑
-            cache.flush()
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
         self._session["stamps"].append((bbox, before, modified))
         written = int(modified.sum())
         self._session["painted"] += written
         return written
 
+    def _flush_stroke(self) -> None:
+        cache = self.context.mask_cache
+        if self._session is None or cache is None:
+            return
+        # QGIS cancels the current render job when a layer requests another repaint.
+        # Both views displaying the mask need to finish before the next batch.
+        if self.context.is_mask_rendering(self.canvas):
+            self._flush_timer.start()
+            return
+        cache.flush()
+
     def end_stroke(self) -> int:
         """提交这一笔：压入一条可撤销的 Mask 补丁，返回写入像素数。"""
+        self._flush_timer.stop()
         session = self._session
         self._session = None
         if not session or not session["stamps"]:
             return 0
         cache = self.context.mask_cache
-        annotation = self.context.annotation_layer
-        if cache is None or annotation is None:
+        if cache is None:
             return 0
         stamps = session["stamps"]
         union = _union_bbox([item[0] for item in stamps])
@@ -315,14 +413,14 @@ class PaintTool(QgsMapTool):
         patch = MaskPatch(tuple(union), before, after)
         text = "橡皮擦" if self.erase else "笔刷"
         if not push_command(
-            annotation.layer, MaskPatchCommand(cache, patch.bbox, patch.before, patch.after, text)
+            cache.layer, MaskPatchCommand(cache, patch.bbox, patch.before, patch.after, text)
         ):
             return 0
-        cache.flush()
         return int(session["painted"])
 
     def cancel_stroke(self) -> int:
         """放弃当前笔画：把这一笔改过的像素还原（不产生历史）。"""
+        self._flush_timer.stop()
         session = self._session
         self._session = None
         if not session or not session["stamps"]:

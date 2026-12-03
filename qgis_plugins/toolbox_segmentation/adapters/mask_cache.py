@@ -43,16 +43,6 @@ def _layer_geotransform(layer) -> tuple[float, float, float, float, float, float
     return (extent.xMinimum(), res_x, 0.0, extent.yMaximum(), 0.0, -res_y)
 
 
-def _read_layer_mask(layer, width: int, height: int) -> np.ndarray:
-    """读回已有 Mask 图层的像素（接管时用）。"""
-    provider = layer.dataProvider()
-    block = provider.block(1, layer.extent(), int(width), int(height))
-    if block is None or not block.isValid():
-        raise RuntimeError("读取已有分割Mask像素失败")
-    array = np.frombuffer(block.data(), dtype=np.uint16).copy()
-    return array.reshape(int(height), int(width))
-
-
 def vsi_unlink(path: str) -> None:
     """删除虚拟文件系统里的文件；不存在时静默通过。
 
@@ -93,21 +83,18 @@ class MaskCache:
         self._dirty: list[tuple[int, int, int, int]] = []
         self._labels: list[LabelClass] = []
         self._path = dataset_path or f"/vsimem/toolbox_seg_mask_{next(_VSIMEM_COUNTER)}.tif"
-        self._dataset = self._create_dataset()
+        self._create_dataset()
         self.layer = QgsRasterLayer(self._path, name, "gdal")
         if not self.layer.isValid():
             raise RuntimeError(f"无法创建 Mask 图层: {self._path}")
+        self._layer_id = self.layer.id()
         self.layer.setCustomProperty("toolbox_segmentation/role", "mask")
         self.set_labels([])
 
     # ------------------------------------------------------------------ 构造
     @classmethod
     def adopt(cls, layer) -> "MaskCache":
-        """接管工程里已存在的「分割Mask」图层（插件重载/重开工程时不会重复建层）。
-
-        复用原图层与其 ``/vsimem`` 数据集（同一进程内重载后数据源仍然有效）；
-        数据源不可写时抛 ``RuntimeError``，由调用方删掉该图层后重建。
-        """
+        """插件重载时复用现有栅格，从内存 GeoTIFF 读回像素。"""
         if layer is None or not layer.isValid():
             raise RuntimeError("已有的分割Mask图层无效")
         width = int(layer.width())
@@ -115,12 +102,12 @@ class MaskCache:
         if width <= 0 or height <= 0:
             raise RuntimeError("已有的分割Mask图层尺寸异常")
         source = str(layer.source())
-        try:
-            dataset = gdal.Open(source, gdal.GA_Update)
-        except Exception as exc:
-            raise RuntimeError(f"打开已有分割Mask数据源失败：{exc}") from exc
+        dataset = gdal.Open(source, gdal.GA_ReadOnly)
         if dataset is None:
-            raise RuntimeError("已有分割Mask数据源不可写（可能已重启 QGIS）")
+            raise RuntimeError("无法读取已有分割Mask")
+        pixels = dataset.ReadAsArray()
+        if pixels is None or pixels.shape != (height, width):
+            raise RuntimeError("已有分割Mask像素尺寸无效")
 
         instance = cls.__new__(cls)
         instance.width = width
@@ -128,12 +115,12 @@ class MaskCache:
         instance.geotransform = _layer_geotransform(layer)
         crs = layer.crs()
         instance.crs_wkt = crs.toWkt() if crs.isValid() else None
-        instance._mask = _read_layer_mask(layer, width, height)
+        instance._mask = np.asarray(pixels, dtype=np.uint16)
         instance._dirty = []
         instance._labels = []
         instance._path = source
-        instance._dataset = dataset
         instance.layer = layer
+        instance._layer_id = layer.id()
         layer.setCustomProperty("toolbox_segmentation/role", "mask")
         instance.set_labels([])
         return instance
@@ -144,7 +131,7 @@ class MaskCache:
         srs.ImportFromEPSG(3857)
         return srs.ExportToWkt()
 
-    def _create_dataset(self):
+    def _create_dataset(self) -> None:
         """创建"可编辑"的内存 Mask 数据集。
 
         **不能加 TILED=YES**：Phase 1 实测发现 QGIS 的 GDAL provider 对 tiled GeoTIFF
@@ -169,7 +156,6 @@ class MaskCache:
         band.WriteArray(self._mask)
         band.FlushCache()
         dataset.FlushCache()
-        return dataset
 
     # ------------------------------------------------------------------ 属性
     @property
@@ -186,13 +172,8 @@ class MaskCache:
         return is_alive(self.layer)
 
     def layer_id(self) -> str:
-        """图层 id；图层已销毁时返回空串。"""
-        if not self.is_alive():
-            return ""
-        try:
-            return self.layer.id()
-        except RuntimeError:
-            return ""
+        """图层删除后也能用这个 id 清理历史。"""
+        return self._layer_id
 
     # ------------------------------------------------------------------ 数据
     def set_mask(self, mask: np.ndarray) -> None:
@@ -349,21 +330,4 @@ class MaskCache:
 
     def dispose(self) -> None:
         """释放内存数据集（插件卸载/关闭工程时调用，避免 ``/vsimem`` 残留）。"""
-        try:
-            self._dataset = None
-        except Exception:  # pragma: no cover
-            pass
         vsi_unlink(self._path)
-
-    def reload_from_disk(self, path: str) -> None:
-        """从磁盘读取 Mask 覆盖当前内容（打开工程用）。"""
-        from ..core.project_io import read_mask_tif
-
-        mask, metadata = read_mask_tif(path)
-        geotransform = metadata.get("geotransform")
-        self._mask = ensure_mask_shape(mask, self.height, self.width)
-        if geotransform:
-            self.geotransform = tuple(geotransform)
-            self._dataset.SetGeoTransform([float(value) for value in self.geotransform])
-        self.mark_all_dirty()
-        self.flush()

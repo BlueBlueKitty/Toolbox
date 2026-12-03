@@ -22,6 +22,7 @@ from qgis.core import (
 )
 
 from ..core.burn import PIXEL_GEOTRANSFORM
+from .crs_utils import transform_rect
 
 
 def roi_map_extent(
@@ -164,11 +165,13 @@ def sample_layers(
     return render_settings(settings)[..., :3]
 
 
-def viewport_radius(canvas, geotransform) -> int:
+def viewport_radius(canvas, geotransform, target_crs=None) -> int:
     """按画布视口大小估算 ROI 半径（像素），并夹在 128~2048 之间。"""
     if canvas is None:
         return 512
     extent = canvas.extent()
+    if target_crs is not None:
+        extent = transform_rect(extent, canvas.mapSettings().destinationCrs(), target_crs)
     gt0, gt1, _gt2, _gt3, _gt4, gt5 = (float(value) for value in geotransform)
     if abs(gt1) < 1e-12 or abs(gt5) < 1e-12:
         return 512

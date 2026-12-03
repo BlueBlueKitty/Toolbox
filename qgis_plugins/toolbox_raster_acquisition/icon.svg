@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Adapted from Google Material Icons apps and south_west. -->
+  <path fill="#4e7fa3" d="M2 7h4v4H2zM7.5 12.5h4v4h-4zM2 18h4v4H2zM13 18h4v4h-4z"/>
+  <path fill="#7ba3be" d="M7.5 7h4v4h-4zM2 12.5h4v4H2zM13 12.5h4v4h-4zM7.5 18h4v4h-4z"/>
+  <path fill="#298b77" transform="translate(9 -1) scale(.7)"
+        d="M15 19V16.5H9L20 5.4 18.2 3.6 7.5 14.5V9H5V19Z"/>
+</svg>

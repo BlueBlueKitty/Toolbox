@@ -2616,6 +2616,11 @@ class ImageSegmentationDialog(QDialog):
         )
         if not settings:
             return
+        if not isinstance(self.project.export_prefs, dict):
+            self.project.export_prefs = {}
+        if settings != self.project.export_prefs.get("export_dialog"):
+            self.project.export_prefs["export_dialog"] = dict(settings)
+            self._set_dirty(True)
         output_dir = Path(settings["output_dir"])
         output_dir.mkdir(parents=True, exist_ok=True)
         exported_paths = []
@@ -2701,12 +2706,6 @@ class ImageSegmentationDialog(QDialog):
                         )
                     step_index += 1
                     self._update_progress(step_index * 100, maximum=max(total_steps * 100, 100))
-            if not isinstance(self.project.export_prefs, dict):
-                self.project.export_prefs = {}
-            self.project.export_prefs["export_dialog"] = dict(settings)
-            self._saved_export_output_dir = self._default_export_output_dir()
-            # 导出选项属于项目状态；后续保存项目时必须写入 .seg_proj。
-            self._set_dirty(True)
             if failed_exports:
                 final_message = []
                 if exported_paths:

@@ -220,10 +220,10 @@ def export_mask_to_vector(
 # Mask ↔ GeoTIFF
 # --------------------------------------------------------------------------- #
 def export_mask_to_tif(
-    mask: np.ndarray, path: str, geotransform, crs_wkt: str | None = None
+    mask: np.ndarray, path: str, geotransform, crs_wkt: str | None = None, *, labels=()
 ) -> str:
     """Mask → GeoTIFF（压缩 + 供 QGIS 直接打开）。"""
-    return write_mask_tif(str(path), np.asarray(mask), tuple(geotransform), crs_wkt, compress=True)
+    return write_mask_tif(str(path), np.asarray(mask), tuple(geotransform), crs_wkt, compress=True, labels=labels)
 
 
 def import_mask_from_tif(path: str) -> tuple[np.ndarray, dict[str, Any]]:

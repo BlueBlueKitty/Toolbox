@@ -138,6 +138,8 @@ class SegmentationExportDialog(QDialog):
         """仅恢复有效的项目导出设置，旧项目则保留当前默认值。"""
         if not isinstance(settings, dict):
             return
+        if isinstance(settings.get("output_dir"), str) and settings["output_dir"].strip():
+            self.dir_edit.setText(settings["output_dir"].strip())
         if isinstance(settings.get("base_name"), str) and settings["base_name"].strip():
             self.base_name_edit.setText(settings["base_name"].strip())
         self.export_vector_check.setChecked(bool(settings.get("export_vector", self.export_vector_check.isChecked())))

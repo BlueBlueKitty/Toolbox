@@ -1,5 +1,6 @@
 [general]
 name=Toolbox Raster Acquisition
+icon=icon.svg
 description=本地栅格获取与在线 DEM 下载
 version=0.1.7
 qgisMinimumVersion=4.2

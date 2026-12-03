@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Adapted from Google Material Icons file_present (outline) and swap_horiz. -->
+  <path fill="#4e7fa3" fill-rule="evenodd"
+        d="M6 20H18V8H14V4H6ZM15 2 20 7V20Q20 22 18 22H6Q4 22 4 20V4Q4 2 6 2Z"/>
+  <path fill="#9067c6" transform="translate(5 6.2) scale(.58)"
+        d="M21 9 17 13V10H10V8H17V5ZM7 11V14H14V16H7V19L3 15Z"/>
+</svg>

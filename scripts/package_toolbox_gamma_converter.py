@@ -14,6 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = ROOT / "qgis_plugins" / "toolbox_gamma_converter"
 FONT_PATH = ROOT / "resources" / "fonts" / "MaterialIcons-Regular.ttf"
+MATERIAL_ICONS_LICENSE = FONT_PATH.with_name("MaterialIcons-LICENSE.txt")
 
 
 def build_archive(output_path: Path) -> Path:
@@ -25,6 +26,7 @@ def build_archive(output_path: Path) -> Path:
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
             archive.write(path, Path(PLUGIN_DIR.name) / path.relative_to(PLUGIN_DIR))
+        archive.write(MATERIAL_ICONS_LICENSE, Path(PLUGIN_DIR.name) / MATERIAL_ICONS_LICENSE.name)
         if FONT_PATH.is_file():
             archive.write(
                 FONT_PATH,

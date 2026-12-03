@@ -158,6 +158,32 @@ def component_mask_at(
     return labels == target_label
 
 
+def component_window_at(
+    values: np.ndarray, row: int, col: int
+) -> tuple[int, int, np.ndarray]:
+    """返回有效种子所在的 8 连通区及其紧凑窗口，坐标顺序为列、行。"""
+    height, width = values.shape
+    left, top, right, bottom = col, row, col + 1, row + 1
+    padding = 128
+    while True:
+        region = component_mask_at(values[top:bottom, left:right], row - top, col - left)
+        expand_left = left > 0 and region[:, 0].any()
+        expand_top = top > 0 and region[0].any()
+        expand_right = right < width and region[:, -1].any()
+        expand_bottom = bottom < height and region[-1].any()
+        if not (expand_left or expand_top or expand_right or expand_bottom):
+            rows = np.flatnonzero(region.any(axis=1))
+            cols = np.flatnonzero(region.any(axis=0))
+            x, y = int(cols[0]), int(rows[0])
+            return left + x, top + y, region[y:rows[-1] + 1, x:cols[-1] + 1].copy()
+        # 只有连通区触及窗口边缘的一侧才需要继续搜索。
+        left = max(0, left - padding) if expand_left else left
+        top = max(0, top - padding) if expand_top else top
+        right = min(width, right + padding) if expand_right else right
+        bottom = min(height, bottom + padding) if expand_bottom else bottom
+        padding *= 4
+
+
 def fill_all_holes(mask: np.ndarray) -> np.ndarray:
     """填掉所有被前景完全包围的孔洞（替代 ``cv2.floodFill`` 的边界扩散写法）。
 

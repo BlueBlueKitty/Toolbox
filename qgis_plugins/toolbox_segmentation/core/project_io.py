@@ -1,4 +1,4 @@
-"""工程持久化：Mask 文件（GeoTIFF）、标注 GeoPackage、标签表与状态 JSON。
+"""工程持久化：Mask 文件（GeoTIFF）、标签表与状态 JSON。
 
 QGIS 侧的插件状态存在 ``QgsProject`` 自定义属性里（adapters/project_store.py 负责），
 本模块只处理**与 Qt 无关**的那部分：分割结果文件路径约定、Mask 的读写、状态 JSON 的原子写入。
@@ -15,9 +15,10 @@ from typing import Any
 import numpy as np
 from osgeo import gdal, osr
 
+from .mask_io import label_rgba
+
 SIDECAR_SUFFIX = "_segmentation"
 MASK_FILE_NAME = "mask.tif"
-ANNOTATIONS_FILE_NAME = "annotations.gpkg"
 LABELS_FILE_NAME = "labels.json"
 AUTOSAVE_FILE_NAME = "state.autosave"
 STATE_ENTRY_KEY = "toolbox_segmentation"
@@ -35,7 +36,6 @@ def sidecar_paths(project_home: str, project_name: str) -> dict[str, str]:
     return {
         "dir": str(base),
         "mask": str(base / MASK_FILE_NAME),
-        "annotations": str(base / ANNOTATIONS_FILE_NAME),
         "labels": str(base / LABELS_FILE_NAME),
         "autosave": str(base / AUTOSAVE_FILE_NAME),
     }
@@ -55,33 +55,48 @@ def write_mask_tif(
     crs_wkt: str | None = None,
     *,
     compress: bool = True,
+    labels=(),
 ) -> str:
     """把 Mask 写成单波段 uint16 GeoTIFF（tiled + DEFLATE，Nodata=0）。"""
     mask = np.asarray(mask, dtype=np.uint16)
     height, width = mask.shape
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
-    driver = gdal.GetDriverByName("GTiff")
-    options = ["TILED=YES", "BIGTIFF=IF_SAFER", "NUM_THREADS=ALL_CPUS"]
-    if compress:
-        options += ["COMPRESS=DEFLATE", "PREDICTOR=2"]
-    dataset = driver.Create(str(temporary), width, height, 1, gdal.GDT_UInt16, options=options)
-    if dataset is None:
-        raise RuntimeError(f"无法创建 Mask 文件: {temporary}")
-    try:
-        if geotransform is not None:
-            dataset.SetGeoTransform([float(value) for value in geotransform])
-        if crs_wkt:
-            dataset.SetProjection(crs_wkt)
-        band = dataset.GetRasterBand(1)
-        band.SetNoDataValue(0)
-        band.WriteArray(mask)
-        band.FlushCache()
-        dataset.FlushCache()
-    finally:
-        dataset = None
-    os.replace(temporary, destination)
+    # Stage beside the destination so replacement stays on the same filesystem.
+    with tempfile.TemporaryDirectory(prefix=".mask-export-", dir=destination.parent) as staging:
+        temporary = Path(staging) / destination.name
+        driver = gdal.GetDriverByName("GTiff")
+        options = ["TILED=YES", "BIGTIFF=IF_SAFER", "NUM_THREADS=ALL_CPUS"]
+        if compress:
+            options += ["COMPRESS=DEFLATE", "PREDICTOR=2"]
+        dataset = driver.Create(str(temporary), width, height, 1, gdal.GDT_UInt16, options=options)
+        if dataset is None:
+            raise RuntimeError(f"无法创建 Mask 文件: {temporary}")
+        try:
+            if geotransform is not None:
+                dataset.SetGeoTransform([float(value) for value in geotransform])
+            if crs_wkt:
+                dataset.SetProjection(crs_wkt)
+            band = dataset.GetRasterBand(1)
+            band.SetNoDataValue(0)
+            if labels:
+                # TIFF 的调色板标签必须在首个瓦片写入前设置。
+                palette = gdal.ColorTable()
+                palette.SetColorEntry(0, (0, 0, 0, 0))
+                colors = {label.id: label.color for label in labels if label.id}
+                for value in np.unique(mask):
+                    if value:
+                        colors.setdefault(int(value), "#94a3b8")
+                for value, color in colors.items():
+                    palette.SetColorEntry(value, label_rgba(color))
+                band.SetRasterColorTable(palette)
+            band.WriteArray(mask)
+            band.FlushCache()
+            dataset.FlushCache()
+        finally:
+            band = None
+            dataset = None
+        os.replace(temporary, destination)
     return str(destination)
 
 

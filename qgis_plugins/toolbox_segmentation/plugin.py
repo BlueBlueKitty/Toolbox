@@ -1,15 +1,4 @@
-"""插件生命周期：菜单/工具条、底图导入、工程成果落盘与恢复、魔法棒工具。
-
-Phase 2 提供的最小可用闭环：
-
-1. **选择/导入分割底图**（任何 QGIS 能打开的栅格；无地理参考图像会挂上虚拟像素参考并提示）；
-2. **初始化分割图层**（``Toolbox 分割`` 组：Mask 栅格 + 标注面图层，标注层自动进入编辑态）；
-3. 用**原生工具**画多边形/矩形 → 立即烧录进 Mask（共用 QGIS 原生撤销，一次 Ctrl+Z 同时回退）；
-4. **魔法棒**：单击取种子 → numpy 区域生长 → 预览描边 → Enter 确认（写 Mask 补丁）/ Esc 取消；
-5. **保存分割成果**：``<工程目录>/<工程名>_segmentation/`` 下的 ``mask.tif`` + ``annotations.gpkg`` +
-   ``labels.json`` + 工程内状态；**恢复分割结果**可原样加载回来；
-6. 自动保存定时器（间隔来自 ``~/.toolbox/qgis_segmentation.ini``，只写副本、不提交图层编辑）。
-"""
+"""QGIS 图像分割工具、栅格预览和 Mask 工程管理。"""
 
 from __future__ import annotations
 
@@ -19,20 +8,23 @@ from pathlib import Path
 
 import numpy as np
 from qgis.core import Qgis, QgsLayerTreeGroup, QgsProject, QgsRasterLayer
-from qgis.PyQt.QtCore import Qt, QTimer
+from qgis.gui import QgsDockWidget
+from qgis.PyQt.QtCore import QByteArray, QEvent, QObject, QSignalBlocker, Qt, QTimer
 from qgis.PyQt.QtGui import QAction, QKeySequence, QShortcut
-from qgis.PyQt.QtWidgets import QFileDialog, QToolBar
+from qgis.PyQt.QtWidgets import (QApplication, QComboBox, QFileDialog, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                                 QPushButton, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import __version__ as PLUGIN_VERSION
-from .adapters.annotation_layer import AnnotationLayer
-from .adapters.burn import BurnController
 from .adapters import export_io
-from .adapters.dual_canvas import MAX_WINDOWS, DualViewWindow
+from .adapters.comparison_layout import ComparisonLayout
+from .adapters.comparison_window import ComparisonWindow
+from .adapters.map_view_sync import CanvasSynchronizer
 from .adapters.mask_cache import MaskCache
+from .adapters.preview_layer import PreviewLayer
+from .adapters.undo import push_mask_patch, release_commands
 from .adapters.qt_utils import is_alive
 from .adapters.project_store import (
-    GROUP_NAME,
-    ROLE_ANNOTATIONS,
+    ROLE_PREVIEW,
     ROLE_MASK,
     ROLE_PROPERTY,
     add_layer,
@@ -42,14 +34,12 @@ from .adapters.project_store import (
     find_layers_by_role,
     is_project_saved,
     load_state,
-    open_annotations,
     project_sidecar_paths,
     read_labels_json,
     remove_layer,
     save_labels_json,
     save_state,
     sidecar_summary,
-    write_annotations,
 )
 from .core.label_store import LabelStore
 from .core.models import DocumentState, LabelClass, MagicWandParams
@@ -58,22 +48,20 @@ from .icons import icon
 from .settings import (
     autosave_interval_ms,
     brush_settings,
-    dual_view_visible,
-    eraser_settings,
-    label_panel_visible,
+    comparison_view_floating,
+    last_base_image_path,
+    last_directory,
     mask_opacity,
+    preview_opacity,
     save_brush_settings,
-    save_dual_view_visible,
-    save_eraser_settings,
-    save_label_panel_visible,
-    save_tool_panel_visible,
     save_wand_settings,
-    tool_panel_visible,
+    update_section,
     wand_settings,
 )
 from .tools.draw_tools import PolygonDrawTool, RectangleDrawTool
 from .tools.magic_wand_tool import MagicWandTool
 from .tools.paint_tool import PaintTool
+from .tools.pixel_info_tool import PixelInfoTool
 from .tools.selection_tool import MaskSelectionTool
 from .ui.label_panel import LabelPanel
 from .ui.tool_panel import SELECTION_MERGE, SELECTION_SINGLE, ToolPanel
@@ -96,9 +84,38 @@ class ToolContext:
     def mask_cache(self) -> MaskCache | None:
         return self._plugin.mask_cache
 
-    @property
-    def annotation_layer(self) -> AnnotationLayer | None:
-        return self._plugin.annotation_layer
+    def is_mask_rendering(self, editing_canvas) -> bool:
+        if editing_canvas.isDrawing():
+            return True
+        canvases = (self._plugin.iface.mapCanvas(), *self._plugin._comparison_views)
+        return any(
+            canvas is not editing_canvas and is_alive(canvas) and canvas.isVisible()
+            and self.mask_cache.layer in canvas.layers() and canvas.isDrawing()
+            for canvas in canvases
+        )
+
+    def pause_mask_preview_jobs(self, editing_canvas):
+        paused = []
+        canvases = dict.fromkeys((editing_canvas, self._plugin.iface.mapCanvas(), *self._plugin._comparison_views))
+        for canvas in canvases:
+            if not is_alive(canvas) or self.mask_cache.layer not in canvas.layers():
+                continue
+            if canvas.previewJobsEnabled():
+                canvas.setPreviewJobsEnabled(False)
+                # isDrawing only tracks the main job. Stop remaining preview
+                # jobs without interrupting a foreground render.
+                if not canvas.isDrawing():
+                    canvas.stopRendering()
+                paused.append(canvas)
+        return paused
+
+    def show_mask_preview(self, mask, bbox, color) -> None:
+        self._plugin._ensure_preview_layer().show(mask, bbox, color)
+
+    def clear_mask_preview(self) -> None:
+        preview = self._plugin.preview_layer
+        if preview is not None:
+            preview.clear()
 
     @property
     def brush_radius_px(self) -> int:
@@ -107,14 +124,6 @@ class ToolContext:
     @property
     def brush_rectangle(self) -> bool:
         return self._plugin.brush_rectangle
-
-    @property
-    def eraser_radius_px(self) -> int:
-        return self._plugin.eraser_radius_px
-
-    @property
-    def eraser_rectangle(self) -> bool:
-        return self._plugin.eraser_rectangle
 
     @property
     def selection_mode(self) -> str:
@@ -143,26 +152,9 @@ class ToolContext:
             return None
 
     def sample_layers(self):
-        """取像素时用哪些图层：**只取底图**。
-
-        真机反馈：魔法棒识别的是"底图 + 半透明分割Mask"的叠加色，
-        于是总在已分割区域里生长。这里固定只渲染底图（没有底图时才退回
-        "画布图层减去分割层"）。
-        """
+        """识别只取底图渲染颜色。"""
         base = self._plugin.base_layer
-        if base is not None and is_alive(base) and base.isValid():
-            return [base]
-        canvas = self.canvas or self._plugin._map_canvas()
-        if canvas is None:
-            return []
-        excluded = set()
-        cache = self._plugin.mask_cache
-        if cache is not None and cache.is_alive():
-            excluded.add(cache.layer.id())
-        annotation = self._plugin.annotation_layer
-        if annotation is not None and is_alive(annotation.layer):
-            excluded.add(annotation.layer.id())
-        return [layer for layer in canvas.layers() if layer.id() not in excluded]
+        return [base] if is_alive(base) and base.isValid() else []
 
     def active_label_id(self) -> int:
         return self._plugin.active_label_id()
@@ -181,17 +173,11 @@ class ToolContext:
             color = QColor("#ff4040")
         return color
 
-    def set_brush_radius(self, radius: int) -> None:
-        self._plugin.set_brush_radius(radius)
+    def set_brush_radius(self, radius: int) -> int:
+        return self._plugin.set_brush_radius(radius)
 
     def set_brush_footprint(self, rectangle: bool) -> None:
         self._plugin.set_brush_rectangle(rectangle)
-
-    def set_eraser_radius(self, radius: int) -> None:
-        self._plugin.set_eraser_radius(radius)
-
-    def set_eraser_footprint(self, rectangle: bool) -> None:
-        self._plugin.set_eraser_rectangle(rectangle)
 
     def set_wand_params(self, params: MagicWandParams) -> None:
         self._plugin.set_wand_params(params)
@@ -204,19 +190,23 @@ class ToolContext:
         self._plugin.notify(message, level)
 
 
-class ToolboxSegmentationPlugin:
+class ToolboxSegmentationPlugin(QObject):
     """图像分割插件主对象。"""
 
     def __init__(self, iface) -> None:
+        super().__init__()
         self.iface = iface
         self.actions: list[QAction] = []
         self._toolbar_actions: list[QAction] = []
         self._toolbar: QToolBar | None = None
         self._toolbar_toggle: QAction | None = None
+        self.sidebar: QgsDockWidget | None = None
+        self.sidebar_action: QAction | None = None
+        self.undo_action: QAction | None = None
+        self.redo_action: QAction | None = None
         self.group = None
         self.mask_cache: MaskCache | None = None
-        self.annotation_layer: AnnotationLayer | None = None
-        self.burn_controller: BurnController | None = None
+        self.preview_layer: PreviewLayer | None = None
         self.base_layer: QgsRasterLayer | None = None
         self.label_store = LabelStore()
         self.magic_wand_action: QAction | None = None
@@ -226,52 +216,46 @@ class ToolboxSegmentationPlugin:
         self.last_message = ""
         self._project_hooks_connected = False
         self.brush_radius_px, self.brush_rectangle = brush_settings()
-        self.eraser_radius_px, self.eraser_rectangle = eraser_settings()
         _wand_dict, self.selection_mode = wand_settings()
         self.wand_params = MagicWandParams(**_wand_dict)
         self.tool_panel: ToolPanel | None = None
-        self.tool_panel_action: QAction | None = None
         self._raster_hook_connected = False
         self._initializing = False
         self.brush_action: QAction | None = None
         self.eraser_action: QAction | None = None
         self._tool_actions: dict[str, QAction] = {}
         self._active_tool_name: str | None = None
-        self._map_tool_hook_connected = False
+        self._map_tool_hook_canvas = None
         self.label_panel: LabelPanel | None = None
-        self.label_panel_action: QAction | None = None
         self._shortcuts: list[QShortcut] = []
         self._current_layer_hook_connected = False
         self._sidecar_ready = False
+        self._result_save_failed = False
         self._editing_canvas = None
-        self.export_menu = None
-        self.dual_view: DualViewWindow | None = None
-        self.dual_view_action: QAction | None = None
+        self._comparison_views = {}
+        self._comparison_layout = None
+        self._view_sync = None
+        self._hover_canvas = None
 
     # ------------------------------------------------------------------ GUI
     def initGui(self) -> None:
-        """建立菜单/工具条。
-
-        注意（真机反馈 #1）：**不再有"初始化分割图层"按钮** —— 导入底图（或工程里已有栅格）时
-        自动创建 ``分割Mask`` + ``分割标注``，与桌面版"导入图像即开始分割"一致。
-        """
+        """建立菜单和工具条。"""
+        QApplication.instance().installEventFilter(self)
         self._toolbar = self.iface.addToolBar("图像分割")
         self._toolbar.setObjectName("ToolboxSegmentationToolbar")
-        self._toolbar_toggle = self._toolbar.addAction(icon("toolbar_collapse"), "收起图像分割工具")
+        self._toolbar_toggle = self._add_action("打开图像分割", "workspace", self._toggle_workspace)
         self._toolbar_toggle.setCheckable(True)
-        self._toolbar_toggle.setChecked(True)
-        self._toolbar_toggle.toggled.connect(self._set_toolbar_expanded)
-
+        self._toolbar.addAction(self._toolbar_toggle)
         self._add_action("打开图像…", "import_image", self.choose_base_image,
-                         "打开图像作为分割底图，并创建 Mask 和标注图层", toolbar=True)
+                         "打开图像作为分割底图，并创建分割Mask和预览Mask", toolbar=True)
+        self._add_action("打开工程文件…", "open_project", self.open_project,
+                         "打开 QGIS 工程并恢复分割 Mask 和标签", toolbar=True)
         self._add_action("保存项目", "save", self.save_project,
-                         "保存 QGIS 工程及关联的 Mask、标注和标签", toolbar=True)
+                         "保存 QGIS 工程和关联的 Mask、标签", toolbar=True)
         self._add_action("导入 Mask…", "import_mask", self.import_mask,
                          "导入 Mask 并替换当前 Mask，可撤销", toolbar=True)
-        self._add_action("导出 Mask…", "import_export", self.export_mask,
-                         "把当前 Mask 导出为 GeoTIFF", toolbar=True)
-        self._add_action("清空 Mask", "clear_mask", self.clear_mask,
-                         "清空当前 Mask 的全部像素，可撤销", toolbar=True)
+        self._add_action("导出…", "export", self.show_export_dialog,
+                         "设置并导出栅格、矢量或训练数据集", toolbar=True)
         selection_action = self._tool_action(
             "选择 Mask 区域", "select", "选择 Mask 区域：单击选择，Ctrl 多选，Delete 删除，点击标签改类"
         )
@@ -283,6 +267,8 @@ class ToolboxSegmentationPlugin:
                                                    "魔法棒：单击图像生成预览，回车确认，Esc 取消，Ctrl+滚轮调整容差")
         self.brush_action = self._tool_action("笔刷", "brush", "笔刷：按住左键绘制当前标签，Ctrl+滚轮调整半径")
         self.eraser_action = self._tool_action("橡皮擦", "eraser", "橡皮擦：按住左键擦除 Mask，Ctrl+滚轮调整半径")
+        self._add_action("清空 Mask", "clear_mask", self.clear_mask,
+                         "清空当前 Mask 的全部像素，可撤销", toolbar=True)
         self._tool_actions = {
             "select": selection_action,
             "magic_wand": self.magic_wand_action,
@@ -291,63 +277,175 @@ class ToolboxSegmentationPlugin:
             "rectangle": self.rectangle_action,
             "polygon": self.polygon_action,
         }
-        self._add_action("保存分割成果", "save_results", self.save_results,
-                         "单独保存 Mask、标注和标签")
-        self._add_action("从分割成果恢复", "restore", self.load_results,
-                         "加载此工程上次保存的分割成果")
-        self._add_action("清理重复分割图层", "layers", self.cleanup_layers_action,
-                         "移除重复或失效的分割图层")
-        self._add_action("把底图放到最下层", "layers", self.lower_base_action,
-                         "把底图移到图层树最下方，避免它遮住分割Mask与标注")
-        self._add_action("恢复自动保存", "restore", self.restore_autosave)
-        self._add_action("分标签导出 Mask", "export", self.export_class_masks)
-        self._add_action("像素信息", "category", self.show_pixel_info)
-        self._build_export_menu()
-        self.tool_panel_action = self._add_action(
-            "参数面板", "tool_panel", None, "魔法棒/笔刷/橡皮擦参数与预览确认"
-        )
-        self.tool_panel_action.setCheckable(True)
-        self.tool_panel_action.setChecked(tool_panel_visible())
-        self.tool_panel_action.toggled.connect(self.toggle_tool_panel)
-        self.label_panel_action = self._add_action(
-            "标签面板", "label_panel", None, "标签类别管理（增删改、配色、快捷键）"
-        )
-        self.label_panel_action.setCheckable(True)
-        self.label_panel_action.setChecked(label_panel_visible())
-        self.label_panel_action.toggled.connect(self.toggle_label_panel)
-        self.dual_view_action = self._add_action(
-            "独立对照窗口", "compare", None, "显示或隐藏独立对照窗口，窗口之间同步平移、缩放和光标",
+        self.undo_action = self._add_action("撤销 Mask 编辑", "undo", self._undo_mask_edit, toolbar=True)
+        self.undo_action.setEnabled(False)
+        self.redo_action = self._add_action("重做 Mask 编辑", "redo", self._redo_mask_edit, toolbar=True)
+        self.redo_action.setEnabled(False)
+        self._comparison_action = self._add_action(
+            "新增对照视图", "compare", self.add_comparison_view,
+            "新增对照视图，使用下拉箭头选择停靠或浮动",
             toolbar=True,
         )
-        self.dual_view_action.setCheckable(True)
-        self.dual_view_action.setChecked(dual_view_visible())
-        self.dual_view_action.toggled.connect(self.toggle_dual_view)
+        comparison_menu = QMenu(self._toolbar)
+        comparison_menu.addAction("在主窗口打开", lambda: self.add_comparison_view(floating=False))
+        comparison_menu.addAction("在独立窗口中打开", lambda: self.add_comparison_view(floating=True))
+        self._comparison_action.setMenu(comparison_menu)
+        self._tool_actions["pixel_info"] = self._tool_action("像素信息", "pixel_info", "点击地图查询像素信息")
+        self.sidebar_action = self._add_action("显示侧栏", "sidebar", self._toggle_sidebar, toolbar=True)
+        self.sidebar_action.setCheckable(True)
         self._connect_project_signals()
         self._connect_current_layer_hook()
         # 先自愈一次：清理历史上重复的分割图层（真机反馈：图层越积越多）
         self.cleanup_duplicate_layers()
-        self._ensure_label_panel()
-        self._ensure_tool_panel()
-        self.toggle_label_panel(self.label_panel_action.isChecked())
-        self.toggle_tool_panel(self.tool_panel_action.isChecked())
+        self._create_sidebar()
+        startup = getattr(self.iface, "initializationCompleted", None)
+        if startup is not None:
+            startup.connect(self._collapse_on_startup)
         self._log(f"插件已加载（版本 {PLUGIN_VERSION}）")
         # 插件加载时的唯一自动行为：**工程里已经有我们的分割图层**才接管它们。
         # 绝不因为"工程里有栅格"就自动建层 —— 否则别的插件（例如 water_edit_qgis）
         # 加载影像时会把「Toolbox 分割」分组一起带出来（真机反馈）。
-        if find_layers_by_role(QgsProject.instance(), ROLE_MASK) or find_layers_by_role(
-            QgsProject.instance(), ROLE_ANNOTATIONS
-        ):
-            self._log("检测到工程里已有分割图层，接管它们（不新建）")
+        if find_layers_by_role(QgsProject.instance(), ROLE_MASK):
             self.initialize_layers()
+        self._restore_comparison_layout(QgsProject.instance())
 
-    def _tool_action(self, text: str, tool_name: str, tooltip: str) -> QAction:
+    def _tool_action(self, text: str, tool_name: str, tooltip: str, *, toolbar: bool = True) -> QAction:
         """建一个可勾选的工具动作（互斥由 :meth:`activate_tool` 统一处理）。"""
-        action = self._add_action(text, tool_name, None, tooltip, toolbar=True)
+        action = self._add_action(text, tool_name, None, tooltip, toolbar=toolbar)
         action.setCheckable(True)
         action.toggled.connect(
             lambda checked, name=tool_name: self.activate_tool(name, checked)
         )
         return action
+
+    def _create_sidebar(self) -> None:
+        dock = QgsDockWidget("图像分割", self._main_window())
+        dock.setObjectName("ToolboxSegmentationSidebar")
+        dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        tabs = QTabWidget(dock)
+        self.tool_panel = ToolPanel(tabs)
+        self.label_panel = LabelPanel(tabs)
+        tabs.addTab(self.tool_panel, "工具参数")
+        tabs.addTab(self.label_panel, "标签")
+        panel = QWidget(tabs)
+        self._comparison_panel = panel
+        layout = QVBoxLayout(panel)
+        self._comparison_picker = QComboBox(panel)
+        self._comparison_picker.currentIndexChanged.connect(self._refresh_comparison_panel)
+        layout.addWidget(self._comparison_picker)
+        self._comparison_layers = QListWidget(panel)
+        self._comparison_layers.itemChanged.connect(self._change_comparison_layer)
+        layout.addWidget(self._comparison_layers)
+        self._comparison_placement = QPushButton("切换窗口位置", panel)
+        self._comparison_placement.clicked.connect(self._toggle_selected_comparison)
+        layout.addWidget(self._comparison_placement)
+        self._comparison_close = QPushButton("关闭对照视图", panel)
+        self._comparison_close.clicked.connect(self._close_selected_comparison)
+        layout.addWidget(self._comparison_close)
+        tabs.addTab(panel, "对照视图")
+        self._refresh_comparison_panel()
+        dock.setWidget(tabs)
+        self.sidebar = dock
+
+        self.tool_panel.wandParamsChanged.connect(self._on_wand_params_changed)
+        self.tool_panel.brushParamsChanged.connect(self._on_brush_params_changed)
+        self.tool_panel.selectionModeChanged.connect(self.set_selection_mode)
+        slider = self.tool_panel.preview_transparency
+        slider.setValue(round((1 - preview_opacity()) * 100))
+        self.tool_panel.previewOpacityChanged.connect(self._preview_opacity_changed)
+        slider.sliderReleased.connect(self._save_preview_opacity)
+        self.tool_panel.confirmRequested.connect(self.confirm_preview)
+        self.tool_panel.cancelRequested.connect(self.cancel_preview)
+        self.label_panel.labelsChanged.connect(self._on_labels_changed)
+        self.label_panel.valueChangeRequested.connect(self.change_label_value)
+        self.label_panel.activeLabelChanged.connect(self.set_active_label)
+        self._sync_tool_panel()
+        self._sync_panel()
+
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        dock.hide()
+        dock.visibilityChanged.connect(self._sync_sidebar_action)
+
+    def _sync_sidebar_action(self, visible: bool) -> None:
+        self.sidebar_action.setChecked(visible)
+        text = "隐藏侧栏" if visible else "显示侧栏"
+        self.sidebar_action.setText(text)
+        self.sidebar_action.setToolTip(text)
+        self.sidebar_action.setStatusTip(text)
+        # 从 QGIS 的“视图 → 面板”恢复 Dock 时，也展开工作区工具栏。
+        if visible and not self._toolbar_toggle.isChecked():
+            self._set_workspace_expanded(True)
+
+    def _collapse_on_startup(self) -> None:
+        """在 QGIS 恢复上次窗口布局后，关闭分割侧栏和工具。"""
+        if self._comparison_views:
+            return
+        self.sidebar.hide()
+        self._set_workspace_expanded(False)
+
+    def _toggle_sidebar(self, visible: bool) -> None:
+        if visible:
+            if not self._toolbar_toggle.isChecked():
+                self._set_workspace_expanded(True)
+            self.sidebar.setUserVisible(True)
+        else:
+            self.sidebar.hide()
+
+    def _toggle_workspace(self, expanded: bool) -> None:
+        if not expanded:
+            # 对话框期间仍处于展开状态，只有确认收起后才改变界面。
+            self._toolbar_toggle.setChecked(True)
+            if not self._confirm_workspace_collapse():
+                return
+            if self._active_tool_name:
+                self._unset_active_tool(self._active_tool_name)
+                self._uncheck_tool_actions()
+                self._sync_tool_panel()
+            self._close_comparison_views()
+            self._toggle_sidebar(False)
+        self._set_workspace_expanded(expanded)
+        if expanded:
+            self._toggle_sidebar(True)
+
+    def _set_workspace_expanded(self, expanded: bool) -> None:
+        self._toolbar_toggle.setChecked(expanded)
+        text = "收起图像分割" if expanded else "打开图像分割"
+        self._toolbar_toggle.setText(text)
+        self._toolbar_toggle.setToolTip(text)
+        self._toolbar_toggle.setStatusTip(text)
+        for action in self._toolbar_actions:
+            if expanded:
+                self._toolbar.addAction(action)
+                if action is self._comparison_action:
+                    button = self._toolbar.widgetForAction(action)
+                    button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+            else:
+                self._toolbar.removeAction(action)
+        for shortcut in self._shortcuts:
+            shortcut.setEnabled(expanded)
+
+    def _confirm_workspace_collapse(self) -> bool:
+        has_mask = self._layers_alive()
+        if not QgsProject.instance().isDirty() and not (has_mask and self._result_save_failed):
+            return self._resolve_preview()
+        buttons = QMessageBox.StandardButton
+        prompt = QMessageBox(self._main_window())
+        prompt.setIcon(QMessageBox.Icon.Question)
+        prompt.setWindowTitle("收起图像分割")
+        prompt.setText("收起前是否保存 QGIS 工程与分割成果？" if has_mask else "收起前是否保存 QGIS 工程？")
+        if has_mask:
+            prompt.setInformativeText("当前会话会保留已完成的标注和撤销历史。")
+        prompt.setStandardButtons(buttons.Save | buttons.No | buttons.Cancel)
+        prompt.button(buttons.Save).setText("保存并收起")
+        prompt.button(buttons.No).setText("不保存，收起")
+        prompt.button(buttons.Cancel).setText("取消")
+        prompt.setDefaultButton(buttons.Save)
+        prompt.setEscapeButton(buttons.Cancel)
+        choice = prompt.exec()
+        prompt.deleteLater()
+        if choice == buttons.Save:
+            return self.save_project()
+        return choice == buttons.No and self._resolve_preview()
 
     def _connect_raster_hook(self) -> None:
         """监听"往工程里加图层"：加了栅格且还没有分割图层时，自动建好（真机反馈 #1）。"""
@@ -385,11 +483,7 @@ class ToolboxSegmentationPlugin:
             pass
 
     def _connect_project_signals(self) -> None:
-        """工程被清空/图层被删时复位插件状态。
-
-        不做这一步就会出现真机上那种崩溃：
-        ``RuntimeError: wrapped C/C++ object of type QgsVectorLayer has been deleted``。
-        """
+        """连接工程持久化和图层生命周期信号。"""
         if self._project_hooks_connected:
             return
         project = QgsProject.instance()
@@ -398,31 +492,60 @@ class ToolboxSegmentationPlugin:
             project.layersRemoved.connect(self._on_layers_removed)
             project.readProject.connect(self._restore_project_results)
             project.writeProject.connect(self._write_project_results)
+            project.writeMapLayer.connect(self._write_result_layer)
             self._project_hooks_connected = True
         except Exception:  # pragma: no cover - 老版本接口差异
             pass
 
     def _write_project_results(self, document):
-        """原生 Ctrl+S 也保存成果；工程 XML 引用持久文件，避免重开时失效。"""
-        if not self._layers_alive() or not self.save_results():
+        """先保存正式 Mask，并从已写入的图层树排除临时预览。"""
+        self._save_comparison_layout()
+        if self._layers_alive():
+            self._result_save_failed = not self._save_mask_and_labels()
+        preview = self.preview_layer
+        if preview is None or not is_alive(preview.layer):
             return
-        paths = project_sidecar_paths(QgsProject.instance())
-        sources = {self.mask_cache.layer.id(): paths["mask"],
-                   self.annotation_layer.layer.id(): paths["annotations"] + "|layername=annotations"}
-        layers = document.elementsByTagName("maplayer")
-        for i in range(layers.count()):
-            element = layers.at(i).toElement()
-            layer_id = element.firstChildElement("id").text()
-            if layer_id in sources:
+        preview_id = preview.layer.id()
+        project = QgsProject.instance()
+        root = project.layerTreeRoot()
+        node = root.findLayer(preview_id)
+        if node is not None:
+            parent = node.parent()
+            index = parent.children().index(node)
+            saved_node = node.clone()
+            custom_order = [layer.id() for layer in root.customLayerOrder()] if root.hasCustomLayerOrder() else None
+
+            def restore_preview():
+                if self.preview_layer is not preview or not is_alive(parent):
+                    return
+                dirty = project.isDirty()
+                project.addMapLayer(preview.layer, False)
+                parent.insertChildNode(index, saved_node)
+                if custom_order is not None:
+                    root.setCustomLayerOrderByIds(custom_order)
+                project.setDirty(dirty)
+
+            # QGIS reads the layer registry after writeProject returns.
+            # Restore on the event loop even if the project write fails.
+            QTimer.singleShot(0, restore_preview)
+            project.takeMapLayer(preview.layer)
+        for tag, attribute in (("layer-tree-layer", "id"), ("layer", "id"), ("item", None)):
+            nodes = document.elementsByTagName(tag)
+            for index in range(nodes.count() - 1, -1, -1):
+                element = nodes.at(index).toElement()
+                if (element.attribute(attribute) if attribute else element.text()) == preview_id:
+                    element.parentNode().removeChild(element)
+
+    def _write_result_layer(self, layer, element, document):
+        """QGIS 在工程信号之后逐层序列化，通过该信号指定持久数据源。"""
+        if self._layers_alive() and layer is self.mask_cache.layer:
+            project = QgsProject.instance()
+            path = project_sidecar_paths(project)["mask"]
+            if Path(path).is_file():
                 source = element.firstChildElement("datasource")
                 while not source.firstChild().isNull():
                     source.removeChild(source.firstChild())
-                source.appendChild(document.createTextNode(sources[layer_id]))
-                if layer_id == self.annotation_layer.layer.id():
-                    provider = element.firstChildElement("provider")
-                    while not provider.firstChild().isNull():
-                        provider.removeChild(provider.firstChild())
-                    provider.appendChild(document.createTextNode("ogr"))
+                source.appendChild(document.createTextNode(project.writePath(path)))
 
     def _restore_project_results(self, *args):
         # readProject 发出时图层树仍在装配；下一轮事件再替换图层，避免悬空引用。
@@ -433,87 +556,75 @@ class ToolboxSegmentationPlugin:
         if not self._project_hooks_connected:
             return
         project = QgsProject.instance()
-        paths = project_sidecar_paths(project)
-        if Path(paths["mask"]).is_file():
-            source = load_state(project).display_state.get("base_source")
-            self.base_layer = self._find_layer_by_source(source) if source else None
-            self.base_layer = self.base_layer or self._first_raster_layer(project)
-            self.cleanup_duplicate_layers()
+        if Path(project_sidecar_paths(project)["mask"]).is_file():
             self.load_results()
-            self._sync_panel()
-            self._rebuild_shortcuts()
+        else:
+            self.cleanup_duplicate_layers()
+        self._restore_comparison_layout(project)
 
     def _on_project_changed(self) -> None:
-        """工程被清空/切换：只丢弃引用，不去碰已销毁的对象。"""
+        """工程被清空或切换时释放分割会话。"""
         self._reset_state(dispose_mask=True)
+        self._close_comparison_views()
+        self.base_layer = None
+        self.label_store = LabelStore()
+        self._active_label_id = None
+        self._sidecar_ready = False
 
     def _on_layers_removed(self, layer_ids) -> None:
-        """用户删掉了分割图层：同样丢弃引用。"""
         if self._initializing:
-            return  # 初始化过程中我们自己会增删图层，别在这里复位状态
-        removed = {str(value) for value in (layer_ids or [])}
-        if not removed:
             return
-        mask_id = self.mask_cache.layer_id() if self.mask_cache is not None else ""
-        annotation_id = (
-            self._annotation_layer_id()
-            if self.annotation_layer is not None
-            else ""
-        )
-        if (mask_id and mask_id in removed) or (annotation_id and annotation_id in removed):
+        if self.mask_cache is not None and self.mask_cache.layer_id() in layer_ids:
             self._reset_state(dispose_mask=True)
-            self.notify("分割图层已被移除，状态已复位（可重新「初始化分割图层」）", level=1)
-
-    def _annotation_layer_id(self) -> str:
-        layer = self.annotation_layer.layer if self.annotation_layer else None
-        if not is_alive(layer):
-            return ""
-        try:
-            return layer.id()
-        except RuntimeError:
-            return ""
+            self.notify("分割Mask已被移除，请重新选择分割底图", level=1)
+        elif self.preview_layer is not None and not is_alive(self.preview_layer.layer):
+            self.preview_layer.dispose()
+            self.preview_layer = None
 
     def _layers_alive(self) -> bool:
-        """插件当前持有的两个图层是否都还在。"""
-        if self.mask_cache is None or self.annotation_layer is None:
-            return False
-        if not self.mask_cache.is_alive():
-            return False
-        return is_alive(self.annotation_layer.layer)
+        return self.mask_cache is not None and self.mask_cache.is_alive()
 
     def _reset_state(self, *, dispose_mask: bool = False) -> None:
         """丢弃所有图层引用（**不**假设对象还活着）。"""
         self._stop_autosave()
-        self._close_dual_view()
+        self._result_save_failed = False
+        self._clear_tool_hover()
+        tool = self.active_tool()
+        self._disconnect_map_tool_hook()
+        if tool is not None:
+            if isinstance(tool, MagicWandTool):
+                tool.clear_preview()
+            if is_alive(tool.canvas):
+                tool.canvas.unsetMapTool(tool)
+                self._restore_pan_tool(tool.canvas)
         self._editing_canvas = None
-        if self.magic_wand_tool is not None:
-            if isinstance(self.magic_wand_tool, MagicWandTool):
-                self.magic_wand_tool.clear_preview()
-            canvas = self._map_canvas()
-            if canvas is not None:
-                try:
-                    canvas.unsetMapTool(self.magic_wand_tool)
-                except Exception:  # pragma: no cover - 已替换/已销毁
-                    pass
-            self.magic_wand_tool = None
-            self._active_tool_name = None
+        self.magic_wand_tool = None
+        self._active_tool_name = None
         self._uncheck_tool_actions()
-        if self.burn_controller is not None:
-            self.burn_controller.disconnect_signals()  # 内部已做存活检查
-            self.burn_controller = None
-        if self.annotation_layer is not None:
-            layer = self.annotation_layer.layer
-            try:
-                if is_alive(layer) and layer.isEditable():
-                    layer.rollBack()
-            except Exception:  # pragma: no cover
-                pass
-            self.annotation_layer = None
+        if self.preview_layer is not None:
+            preview, self.preview_layer = self.preview_layer, None
+            if is_alive(preview.layer):
+                remove_layer(QgsProject.instance(), preview.layer)
+            preview.dispose()
         if self.mask_cache is not None:
+            cache, self.mask_cache = self.mask_cache, None
+            if is_alive(cache.layer):
+                stack = cache.layer.undoStack()
+                if self.undo_action is not None:
+                    stack.canUndoChanged.disconnect(self.undo_action.setEnabled)
+                    stack.indexChanged.disconnect(self._mark_mask_edited)
+                if self.redo_action is not None:
+                    stack.canRedoChanged.disconnect(self.redo_action.setEnabled)
+                stack.clear()
+            release_commands(cache.layer_id())
             if dispose_mask:
-                self.mask_cache.dispose()
-            self.mask_cache = None
+                cache.dispose()
+        if self.undo_action is not None:
+            self.undo_action.setEnabled(False)
+        if self.redo_action is not None:
+            self.redo_action.setEnabled(False)
         # 面板留空但保留（工程清空后不应显示上一个工程的标签）
+        self.group = None
         self._active_tool_name = None
         self.notify_preview_state(None)
         self._sync_tool_panel()
@@ -524,45 +635,6 @@ class ToolboxSegmentationPlugin:
                 pass
 
     # ------------------------------------------------------------------ 标签面板
-    def _ensure_label_panel(self) -> LabelPanel:
-        """创建（或复用）标签 Dock 并接好信号。"""
-        if self.label_panel is not None and is_alive(self.label_panel):
-            return self.label_panel
-        main_window = None
-        try:
-            main_window = self.iface.mainWindow()
-        except Exception:  # pragma: no cover - 无 GUI
-            main_window = None
-        panel = LabelPanel(main_window)
-        panel.labelsChanged.connect(self._on_labels_changed)
-        panel.valueChangeRequested.connect(self.change_label_value)
-        panel.activeLabelChanged.connect(self.set_active_label)
-        panel.brushRadiusChanged.connect(self.set_brush_radius)
-        panel.brushFootprintChanged.connect(self.set_brush_rectangle)
-        panel.set_brush_settings(self.brush_radius_px, self.brush_rectangle)
-        if main_window is not None:
-            try:
-                main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, panel)
-            except Exception:  # pragma: no cover - 无主窗口
-                pass
-        self.label_panel = panel
-        self._sync_panel()
-        self._rebuild_shortcuts()
-        return panel
-
-    def toggle_label_panel(self, checked: bool) -> None:
-        """显示/隐藏标签面板（并记住选择）。"""
-        panel = self._ensure_label_panel()
-        try:
-            panel.setVisible(bool(checked))
-        except Exception:  # pragma: no cover - 已销毁
-            pass
-        if self.label_panel_action is not None and self.label_panel_action.isChecked() != bool(checked):
-            self.label_panel_action.blockSignals(True)
-            self.label_panel_action.setChecked(bool(checked))
-            self.label_panel_action.blockSignals(False)
-        save_label_panel_visible(bool(checked))
-
     def _sync_panel(self) -> None:
         """把标签表与活动标签灌进面板（工程加载/重建后调用）。"""
         if self.label_panel is None or not is_alive(self.label_panel):
@@ -581,22 +653,15 @@ class ToolboxSegmentationPlugin:
                 self.notify(f"类别的 {field} 不得重复", 2)
                 self._sync_panel()
                 return
-        if not labels:
-            self.notify("至少需要保留一个标签类别", level=2)
-            self._sync_panel()
-            return
         self.label_store.set_labels(labels)
         labels = self.label_store.labels()
-        active = self.active_label_id()
-        if active not in {label.id for label in labels}:
-            active = labels[0].id
-            self._active_label_id = active
+        active = self.label_panel.active_id()
+        self._active_label_id = active if active in {label.id for label in labels} else (labels[0].id if labels else None)
         if self.mask_cache is not None and self.mask_cache.is_alive():
             self.mask_cache.set_labels(labels)
-        if self.annotation_layer is not None and is_alive(self.annotation_layer.layer):
-            self.annotation_layer.refresh_labels(labels, active)
         self._rebuild_shortcuts()
         self._sync_panel()
+        self._refresh_label_color()
         self._persist_labels()
         self._check_deleted_label_pixels(labels)
 
@@ -606,7 +671,7 @@ class ToolboxSegmentationPlugin:
         if new in self.label_store.used_ids() or (self.mask_cache is not None and np.any(self.mask_cache.mask == new)):
             self.notify("新值已被标签或 Mask 使用", 2)
             return False
-        if QMessageBox.question(self._main_window(), "修改类别值", "同步修改 Mask 与标注并清空撤销历史？") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self._main_window(), "修改类别值", "修改 Mask 中的类别值并清空撤销历史？") != QMessageBox.StandardButton.Yes:
             return False
         self.label_store.rename_value(old, new)
         if self.mask_cache:
@@ -614,23 +679,14 @@ class ToolboxSegmentationPlugin:
             changed[changed == old] = new
             self.mask_cache.set_mask(changed)
             self.mask_cache.flush()
-        if self.annotation_layer:
-            layer = self.annotation_layer.layer
-            index = self.annotation_layer.field_index("label_id")
-            for feature in layer.getFeatures():
-                if int(feature[index] or 0) == old:
-                    layer.changeAttributeValue(feature.id(), index, new)
-            layer.undoStack().clear()
-            self.mask_cache.set_mask(changed)
-            self.mask_cache.flush()
-            if self.burn_controller:
-                self.burn_controller.adopt_current_state()
-            self.annotation_layer.refresh_labels(self.label_store.labels(), new if self.active_label_id() == old else self.active_label_id())
+            self.mask_cache.layer.undoStack().clear()
+            release_commands(self.mask_cache.layer)
         if self.active_label_id() == old:
             self._active_label_id = new
         if self.mask_cache:
             self.mask_cache.set_labels(self.label_store.labels())
         self._sync_panel()
+        self._refresh_label_color()
         self._rebuild_shortcuts()
         self._persist_labels()
         return True
@@ -687,6 +743,7 @@ class ToolboxSegmentationPlugin:
             try:
                 shortcut = QShortcut(QKeySequence(key), main_window)
                 shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                shortcut.setEnabled(bool(self._toolbar_toggle and self._toolbar_toggle.isChecked()))
                 shortcut.activated.connect(
                     lambda _key=key: self.activate_label_by_shortcut(_key)
                 )
@@ -704,25 +761,31 @@ class ToolboxSegmentationPlugin:
         return False
 
     def set_active_label(self, label_id: int) -> bool:
-        """设置活动标签：同步标注层默认值、面板高亮与工程状态。"""
+        """设置活动标签并更新面板与工程状态。"""
         labels = self.label_store.labels()
         if int(label_id) not in {label.id for label in labels}:
             return False
         self._active_label_id = int(label_id)
-        if self.annotation_layer is not None and is_alive(self.annotation_layer.layer):
-            self.annotation_layer.set_active_label(self._active_label_id, labels)
         if self.label_panel is not None and is_alive(self.label_panel):
             self.label_panel.set_active_id(self._active_label_id)
         tool = self.active_tool()
         if isinstance(tool, MaskSelectionTool):
             tool.assign(self._active_label_id)
-        elif isinstance(tool, MagicWandTool) and tool.has_preview():
-            tool.confirm()
+        self._refresh_label_color()
         self._persist_labels()
         label = self.label_store.get(self._active_label_id)
         if label is not None:
             self.notify(f"活动标签：{label.name}（{label.id}）", level=1)
         return True
+
+    def _refresh_label_color(self) -> None:
+        tool = self.active_tool()
+        if isinstance(tool, MagicWandTool) and self.preview_layer is not None:
+            self.preview_layer.set_color(tool.context.active_label_color())
+        elif isinstance(tool, PaintTool):
+            tool.refresh_footprint()
+        elif isinstance(tool, (RectangleDrawTool, PolygonDrawTool)):
+            tool.refresh_preview_color()
 
     def _connect_current_layer_hook(self) -> None:
         """跟随 QGIS 活动图层变化，更新面板提示（原生集成的一部分）。"""
@@ -737,82 +800,14 @@ class ToolboxSegmentationPlugin:
     def _on_current_layer_changed(self, layer) -> None:
         if self.label_panel is None or not is_alive(self.label_panel):
             return
-        if self.annotation_layer is not None and layer is self.annotation_layer.layer:
-            self.label_panel.hint.setText("正在编辑「分割标注」：活动标签决定新要素类别与绘制颜色")
-        elif self.mask_cache is not None and layer is self.mask_cache.layer:
-            self.label_panel.hint.setText("当前是「分割Mask」（像素权威数据）：用笔刷/橡皮擦直接改像素")
+        if self.mask_cache is not None and layer is self.mask_cache.layer:
+            self.label_panel.hint.setText("当前是「分割Mask」，可绘制、擦除或使用魔法棒")
+        elif self.preview_layer is not None and layer is self.preview_layer.layer:
+            self.label_panel.hint.setText("当前是「预览Mask」，确认魔法棒选区后写入分割Mask")
         else:
             self.label_panel.hint.setText("双击单元格编辑；颜色列点击选色；快捷键为单个字符")
 
     # ------------------------------------------------------------------ 导入导出
-    def cleanup_layers_action(self) -> bool:
-        """手动触发"只留一套"的清理，并把清理前后的图层清单写进日志（排障用）。"""
-        before = self._layer_inventory()
-        self._log(f"[清理] 清理前图层：{before}")
-        keep_mask = self.mask_cache.layer if (self.mask_cache is not None and self.mask_cache.is_alive()) else None
-        keep_annotation = (
-            self.annotation_layer.layer
-            if self.annotation_layer is not None and is_alive(self.annotation_layer.layer)
-            else None
-        )
-        removed = self.cleanup_duplicate_layers(keep_mask, keep_annotation, notify=False)
-        after = self._layer_inventory()
-        self._log(f"[清理] 清理后图层（删除 {removed} 个）：{after}")
-        self.notify(f"已清理 {removed} 个重复/失效的分割图层；当前图层：{after}", level=1)
-        # 清理后如果插件状态指向的图层已被删掉，就重建一次（保证状态与工程一致）
-        if self.mask_cache is not None and self.mask_cache.layer_id() not in QgsProject.instance().mapLayers():
-            self.initialize_layers(force=True)
-        return True
-
-    def lower_base_action(self) -> bool:
-        """手动把底图放到图层树最下方（自动置底有时不生效时的兜底）。"""
-        base = self.base_layer
-        if base is None or not is_alive(base):
-            self.notify("当前没有可置底的底图", level=2)
-            return False
-        moved = self._lower_base_layer(base)
-        self._ensure_group_on_top()
-        self._log(f"手动把底图置底：{'成功' if moved else '无需移动'}；当前图层 {self._layer_inventory()}")
-        self.notify(
-            f"底图置底：{'已移动' if moved else '本来就在最下方'}；当前图层 {self._layer_inventory()}",
-            level=1,
-        )
-        return moved
-
-    def _build_export_menu(self) -> None:
-        """把其余导入和导出操作集中在插件子菜单。"""
-        from qgis.PyQt.QtWidgets import QMenu
-
-        window = None
-        try:
-            window = self.iface.mainWindow()
-        except Exception:  # pragma: no cover
-            pass
-        menu = QMenu("导入 / 导出", window)
-        menu.setObjectName("ToolboxSegmentationExportMenu")
-        menu.setIcon(icon("import_export"))
-        menu.setToolTipsVisible(True)
-        items = (
-            ("导入矢量标注…", "export_vector", self.import_vector,
-             "把外部矢量（GeoPackage/Shapefile/GeoJSON…）烧录进 Mask"),
-            ("导出矢量…", "export_vector", self.export_vector,
-             "逐类别多边形化并写成矢量文件（可选简化容差）"),
-            ("导出数据集…", "export_dataset", self.export_dataset_dialog,
-             "导出 COCO / YOLO / VOC 标注数据集"),
-        )
-        for text, icon_key, slot, tooltip in items:
-            action = QAction(icon(icon_key), text, window)
-            action.setObjectName(f"ToolboxSegmentation::{text}")
-            action.setToolTip(tooltip)
-            action.setStatusTip(tooltip)
-            action.triggered.connect(slot)
-            menu.addAction(action)
-        try:
-            self.iface.addPluginToMenu("图像分割", menu.menuAction())
-        except Exception:  # pragma: no cover
-            pass
-        self.export_menu = menu
-
     def _mask_ready(self) -> bool:
         if not self._layers_alive():
             self.notify("请先初始化分割图层", level=2)
@@ -850,12 +845,8 @@ class ToolboxSegmentationPlugin:
         bbox = (0, 0, current.shape[1], current.shape[0])
         before = current.copy()
         after = np.asarray(imported, dtype=np.uint16).copy()
-        from .adapters.undo import MaskPatchCommand, push_command
-
-        if not push_command(
-            self.annotation_layer.layer,
-            MaskPatchCommand(self.mask_cache, bbox, before, after, "导入 Mask"),
-        ):
+        cache = self.mask_cache
+        if not push_mask_patch(cache.layer, cache, bbox, before, after, "导入 Mask"):
             return False
         labels = self.label_store.labels()
         known = {label.id for label in labels}
@@ -864,7 +855,6 @@ class ToolboxSegmentationPlugin:
                 labels.append(LabelClass(id=int(value), name=f"类别 {value}", color=self._class_color(int(value))))
         self.label_store.set_labels(labels)
         self.mask_cache.set_labels(labels)
-        self.annotation_layer.refresh_labels(labels, self.active_label_id())
         self._sync_panel()
         self._persist_labels()
         self.mask_cache.flush()
@@ -875,16 +865,51 @@ class ToolboxSegmentationPlugin:
         )
         return True
 
-    def export_mask(self) -> bool:
-        """导出当前 Mask 为 GeoTIFF。"""
+    def show_export_dialog(self) -> bool:
+        from .ui.export_dialog import ExportDialog
+
         if not self._mask_ready():
             return False
-        suggested = str(Path.home() / "mask.tif")
-        path, _selected = QFileDialog.getSaveFileName(
-            self.iface.mainWindow(), "导出 Mask", suggested, "GeoTIFF (*.tif);;PNG (*.png);;BMP (*.bmp)"
+        base = self.base_layer
+        stem = Path(base.source()).stem if is_alive(base) else "mask"
+        project = QgsProject.instance()
+        state = self._document_state()
+        dialog = ExportDialog(
+            self._main_window(), f"{stem}_mask", export_io.VECTOR_FILTERS,
+            last_directory("export"), state.export_dialog,
         )
-        if not path:
+        if not dialog.exec():
             return False
+        settings = dialog.settings()
+        if settings != state.export_dialog:
+            state.export_dialog = settings
+            save_state(project, state)
+            project.setDirty(True)
+        raster, vector, driver, tolerance, dataset = dialog.outputs()
+        results = []
+        if raster:
+            results.append(self.export_mask(str(raster)))
+        if vector:
+            results.append(self.export_vector(str(vector), driver, tolerance))
+        if dataset:
+            results.append(self.export_dataset(dataset, str(dialog.directory / f"{dialog.stem}_{dataset}"), dialog.stem))
+        if any(results):
+            update_section("export", {"last_directory": str(dialog.directory.absolute())})
+        success = all(results)
+        message = self.last_message
+        if len(results) > 1:
+            message = f"已完成 {sum(results)}/{len(results)} 项导出"
+            self.notify(message, level=0 if success else 2)
+        if hasattr(self.iface, "messageBar"):
+            bar = self.iface.messageBar()
+            if success:
+                bar.pushSuccess("导出成功", message)
+            else:
+                bar.pushWarning("导出未完成", message)
+        return success
+
+    def export_mask(self, path: str) -> bool:
+        """导出当前 Mask 为 GeoTIFF、PNG 或 BMP。"""
         try:
             if Path(path).suffix.lower() in (".png", ".bmp"):
                 from .core.mask_io import write_palette_mask
@@ -896,6 +921,7 @@ class ToolboxSegmentationPlugin:
                 path,
                 self.mask_cache.geotransform,
                 self.mask_cache.crs_wkt,
+                labels=self.label_store.labels(),
             )
         except Exception as exc:
             self.notify(f"导出 Mask 失败：{exc}", level=2)
@@ -903,39 +929,8 @@ class ToolboxSegmentationPlugin:
         self.notify(f"Mask 已导出：{written}", level=0)
         return True
 
-    def export_vector(self) -> bool:
-        """Mask → 矢量文件（逐类别多边形化 + 可选简化容差）。"""
-        if not self._mask_ready():
-            return False
-        filters = ";;".join(export_io.VECTOR_FILTERS.keys())
-        suggested = str(Path.home() / "mask_polygons.gpkg")
-        path, selected_filter = QFileDialog.getSaveFileName(
-            self.iface.mainWindow(), "导出矢量", suggested, filters
-        )
-        if not path:
-            return False
-        tolerance = 0.0
-        try:
-            from qgis.PyQt.QtWidgets import QInputDialog
-
-            tolerance, ok = QInputDialog.getDouble(
-                self.iface.mainWindow(),
-                "简化容差",
-                "多边形简化容差（像素，0 = 不简化）：",
-                0.0,
-                0.0,
-                20.0,
-                2,
-            )
-            if not ok:
-                return False
-        except Exception:  # pragma: no cover - 无对话框时按不简化处理
-            tolerance = 0.0
-        driver = None
-        for label, (candidate_driver, suffix) in export_io.VECTOR_FILTERS.items():
-            if label == selected_filter or path.lower().endswith(suffix):
-                driver = candidate_driver
-                break
+    def export_vector(self, path: str, driver: str, tolerance: float) -> bool:
+        """将正式 Mask 按类别多边形化并保存。"""
         crs = self.mask_cache.layer.crs() if self.mask_cache.is_alive() else None
         try:
             result = export_io.export_mask_to_vector(
@@ -958,34 +953,8 @@ class ToolboxSegmentationPlugin:
         )
         return True
 
-    def export_dataset_dialog(self) -> bool:
+    def export_dataset(self, fmt: str, directory: str, stem: str) -> bool:
         """导出 COCO / YOLO / VOC 数据集。"""
-        if not self._mask_ready():
-            return False
-        try:
-            from qgis.PyQt.QtWidgets import QInputDialog
-
-            fmt, ok = QInputDialog.getItem(
-                self.iface.mainWindow(),
-                "导出数据集",
-                "格式：",
-                ["COCO (json)", "YOLO (txt)", "VOC (xml)"],
-                0,
-                False,
-            )
-            if not ok:
-                return False
-            fmt = fmt.split()[0].lower()
-        except Exception:  # pragma: no cover
-            fmt = "coco"
-        directory = QFileDialog.getExistingDirectory(
-            self.iface.mainWindow(), "选择数据集输出目录", str(Path.home())
-        )
-        if not directory:
-            return False
-        stem = "mask"
-        if self.base_layer is not None and is_alive(self.base_layer):
-            stem = Path(self.base_layer.source()).stem or "mask"
         try:
             result = export_io.export_dataset(
                 fmt,
@@ -1004,66 +973,212 @@ class ToolboxSegmentationPlugin:
         )
         return True
 
-    # ------------------------------------------------------------------ 并排视图
-    def toggle_dual_view(self, checked: bool) -> None:
-        """开关**独立窗口**里的第二个画布（上限 2 窗，与主视图同步；真机反馈 #8）。"""
-        if not checked:
-            self._close_dual_view()
-            save_dual_view_visible(False)
+    # ------------------------------------------------------------------ 对照视图
+    def add_comparison_view(self, *, floating=None) -> None:
+        if self.iface.mapCanvas() is None:
             return
-        canvas = self._map_canvas()
-        if canvas is None:
-            return
-        if self.dual_view is not None and is_alive(self.dual_view):
-            view = self.dual_view
+        if floating is None:
+            floating = comparison_view_floating()
         else:
-            view = DualViewWindow(self.iface.mapCanvas(), self._main_window())
-            view.canvasActivated.connect(self._activate_canvas)
-            saved = load_state(QgsProject.instance()).display_state.get("dual_view", {})
-            view.hidden_layers = set(saved.get("hidden", []))
-            view.sync_view.setChecked(saved.get("sync_extent", True))
-            view.sync_cursor.setChecked(saved.get("sync_cursor", True))
-            view.independent_layers.setChecked(saved.get("independent", False))
-            try:
-                view.closed.connect(self._on_dual_view_closed)
-            except Exception:  # pragma: no cover
-                pass
-            self.dual_view = view
-        self.iface.mapCanvas().installEventFilter(view)
-        view.mirror_layers()
-        try:
-            view.show_window()
-        except Exception:  # pragma: no cover - 无 GUI
-            pass
-        save_dual_view_visible(True)
-        self.notify(f"并排视图已弹出独立窗口（最多 {MAX_WINDOWS} 个窗口，视图与光标同步）", level=1)
+            update_section("comparison", {"floating": floating})
+        titles = {view.windowTitle() for view in self._comparison_views.values()}
+        number = 1
+        while f"图像分割对照 {number}" in titles:
+            number += 1
+        view = self._create_comparison(f"图像分割对照 {number}", self._comparison_layer_keys())
+        self.sidebar.widget().setCurrentWidget(self._comparison_panel)
+        self._toggle_sidebar(True)
+        if floating:
+            self._float_comparison(view)
+        else:
+            self._embed_comparison(view)
+        self._view_sync.align(self.iface.mapCanvas(), (view.canvas,))
 
-    def _on_dual_view_closed(self) -> None:
-        """用户直接关掉窗口时同步按钮状态。"""
-        name = self._active_tool_name
+    def _create_comparison(self, title, layers=()):
+        primary = self.iface.mapCanvas()
+        if not self._toolbar_toggle.isChecked():
+            self._toggle_workspace(True)
+        if self._view_sync is None:
+            self._comparison_layout = ComparisonLayout(primary, self._main_window())
+            self._view_sync = CanvasSynchronizer(primary)
+            self._view_sync.add_canvas(primary)
+            self._view_sync.canvasActivated.connect(self._select_comparison_canvas)
+            self._view_sync.canvasActivated.connect(self._activate_canvas)
+            self._view_sync.canvasHovered.connect(self._show_tool_hover)
+        view = ComparisonWindow(title, primary, self._main_window(), layers)
+        view.closing.connect(self._on_comparison_close)
+        view.embedRequested.connect(lambda: self._embed_comparison(view))
+        view.layersChanged.connect(self._refresh_comparison_panel)
+        view.floating_geometry = QByteArray()
+        self._comparison_views[view.canvas] = view
+        self._view_sync.add_canvas(view.canvas)
+        self._comparison_picker.addItem(title, view.canvas)
+        self._select_comparison_canvas(view.canvas)
+        return view
+
+    def _embed_comparison(self, view):
+        if view.isWindow():
+            view.floating_geometry = view.saveGeometry()
+        self._comparison_layout.add(view)
+        view.set_embedded(True)
+        self._align_placed_comparison(view)
+        QgsProject.instance().setDirty(True)
+        self._refresh_comparison_panel()
+
+    def _float_comparison(self, view):
+        self._comparison_layout.remove(view)
+        view.setParent(self._main_window(), Qt.WindowType.Window)
+        view.set_embedded(False)
+        view.resize(760, 580)
+        if not view.floating_geometry.isEmpty():
+            view.restoreGeometry(view.floating_geometry)
+        view.show()
+        self._align_placed_comparison(view)
+        QgsProject.instance().setDirty(True)
+        self._refresh_comparison_panel()
+
+    def _align_placed_comparison(self, view):
+        canvas = view.canvas
+        self._view_sync.align(self.iface.mapCanvas(), (canvas,))
+        # Reparenting can queue a second resize after the window is shown.
+        def align_after_layout():
+            if canvas in self._comparison_views:
+                self._view_sync.align(self.iface.mapCanvas(), (canvas,))
+
+        QTimer.singleShot(0, align_after_layout)
+
+    def _select_comparison_canvas(self, canvas):
+        if canvas in self._comparison_views:
+            self._comparison_picker.setCurrentIndex(self._comparison_picker.findData(canvas))
+
+    def _selected_comparison(self):
+        return self._comparison_views.get(self._comparison_picker.currentData())
+
+    def _refresh_comparison_panel(self):
+        view = self._selected_comparison()
+        self._comparison_close.setEnabled(view is not None)
+        self._comparison_placement.setEnabled(view is not None)
+        with QSignalBlocker(self._comparison_layers):
+            self._comparison_layers.clear()
+            if view is None:
+                return
+            self._comparison_placement.setText("放回主窗口" if view.isWindow() else "浮动为独立窗口")
+            for row in range(view.layer_list.count()):
+                self._comparison_layers.addItem(QListWidgetItem(view.layer_list.item(row)))
+
+    def _change_comparison_layer(self, item):
+        view = self._selected_comparison()
+        if view is not None:
+            view.set_layer_visible(item.data(Qt.ItemDataRole.UserRole), item.checkState())
+
+    def _toggle_selected_comparison(self):
+        view = self._selected_comparison()
+        if view is not None:
+            if view.isWindow():
+                self._embed_comparison(view)
+            else:
+                self._float_comparison(view)
+
+    def _close_selected_comparison(self):
+        view = self._selected_comparison()
+        if view is not None:
+            view.close()
+
+    def _save_comparison_layout(self):
+        project = QgsProject.instance()
+        if not self._comparison_views:
+            project.removeEntry("ToolboxSegmentation", "comparisonLayout")
+            return
+        views = list(self._comparison_views.values())
+        layout = self._comparison_layout.snapshot({view: view.windowTitle() for view in views})
+        entries = []
+        layer_keys = self._comparison_layer_keys()
+        for view in views:
+            geometry = view.saveGeometry() if view.isWindow() else view.floating_geometry
+            entries.append({
+                "name": view.windowTitle(), "floating": view.isWindow(),
+                "geometry": bytes(geometry.toHex()).decode("ascii"),
+                "layers": sorted(layer_keys.get(layer_id, layer_id) for layer_id in view.visible_ids),
+            })
+        project.writeEntry("ToolboxSegmentation", "comparisonLayout",
+                           json.dumps({"tree": layout, "views": entries}, ensure_ascii=False))
+
+    def _comparison_layer_keys(self):
+        keys = {}
+        if self._layers_alive():
+            keys[self.mask_cache.layer.id()] = "toolbox:mask"
+        if self.preview_layer is not None and is_alive(self.preview_layer.layer):
+            keys[self.preview_layer.layer.id()] = "toolbox:preview"
+        return keys
+
+    def _restore_comparison_layout(self, project):
+        serialized, exists = project.readEntry("ToolboxSegmentation", "comparisonLayout")
+        if not exists or self._comparison_views or self.iface.mapCanvas() is None:
+            return
+        try:
+            state = json.loads(serialized)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(state, dict):
+            return
+        dirty = project.isDirty()
+        primary = self.iface.mapCanvas()
+        embedded = {"": primary}
+        layer_ids = {key: layer_id for layer_id, key in self._comparison_layer_keys().items()}
+        for entry in state.get("views", []):
+            view = self._create_comparison(
+                entry["name"], (layer_ids.get(key, key) for key in entry["layers"])
+            )
+            view.floating_geometry = QByteArray.fromHex(entry.get("geometry", "").encode("ascii"))
+            if entry["floating"]:
+                self._float_comparison(view)
+            else:
+                view.set_embedded(True)
+                embedded[view.windowTitle()] = view
+        if len(embedded) > 1:
+            self._comparison_layout.restore(state["tree"], embedded)
+        if self._view_sync is not None:
+            self._view_sync.align(primary, self._comparison_views)
+            self._refresh_comparison_panel()
+        project.setDirty(dirty)
+
+    def _leave_comparison_canvas(self) -> None:
+        self._disconnect_map_tool_hook()
         tool = self.active_tool()
-        if tool is not None and self._editing_canvas is not None:
+        if tool is not None:
             tool.canvas.unsetMapTool(tool)
         self._editing_canvas = None
-        self.dual_view = None
-        if name and self._layers_alive():
-            self.activate_tool(name, True)
-        if self.dual_view_action is not None and self.dual_view_action.isChecked():
-            self.dual_view_action.blockSignals(True)
-            self.dual_view_action.setChecked(False)
-            self.dual_view_action.blockSignals(False)
-        save_dual_view_visible(False)
+        self.magic_wand_tool = None
+        self._active_tool_name = None
 
-    def _close_dual_view(self) -> None:
-        view = self.dual_view
-        self.dual_view = None
-        if view is None:
-            return
-        try:
-            view.detach()
+    def _on_comparison_close(self, canvas) -> None:
+        self._clear_tool_hover()
+        if self._editing_canvas is canvas:
+            name = self._active_tool_name
+            self._leave_comparison_canvas()
+            if name and self._layers_alive():
+                self.activate_tool(name, True)
+        view = self._comparison_views.pop(canvas)
+        self._comparison_layout.remove(view)
+        self._comparison_picker.removeItem(self._comparison_picker.findData(canvas))
+        self._refresh_comparison_panel()
+        QgsProject.instance().setDirty(True)
+        sync = self._view_sync
+        sync.remove_canvas(canvas)
+        if not self._comparison_views:
+            sync.remove_canvas(sync.parent())
+            sync.deleteLater()
+            self._view_sync = None
+            self._comparison_layout = None
+
+    def _close_comparison_views(self) -> None:
+        project = QgsProject.instance()
+        dirty = project.isDirty()
+        if self._editing_canvas in self._comparison_views:
+            self._leave_comparison_canvas()
+        for view in tuple(self._comparison_views.values()):
             view.close()
-        except Exception:  # pragma: no cover - 已销毁
-            pass
+        project.setDirty(dirty)
 
     # ------------------------------------------------------------------ 参数面板
     def _main_window(self):
@@ -1072,49 +1187,16 @@ class ToolboxSegmentationPlugin:
         except Exception:  # pragma: no cover
             return None
 
-    def _ensure_tool_panel(self) -> ToolPanel:
-        """创建（或复用）参数 Dock 并接好信号。"""
-        if self.tool_panel is not None and is_alive(self.tool_panel):
-            return self.tool_panel
-        main_window = self._main_window()
-        panel = ToolPanel(main_window)
-        panel.wandParamsChanged.connect(self._on_wand_params_changed)
-        panel.brushParamsChanged.connect(self._on_brush_params_changed)
-        panel.eraserParamsChanged.connect(self._on_eraser_params_changed)
-        panel.selectionModeChanged.connect(self.set_selection_mode)
-        panel.previewDisplayChanged.connect(self._preview_display_changed)
-        panel.confirmRequested.connect(self.confirm_preview)
-        panel.cancelRequested.connect(self.cancel_preview)
-        if main_window is not None:
-            try:
-                main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, panel)
-            except Exception:  # pragma: no cover
-                pass
-        self.tool_panel = panel
-        self._sync_tool_panel()
-        return panel
-
-    def toggle_tool_panel(self, checked: bool) -> None:
-        panel = self._ensure_tool_panel()
-        try:
-            panel.setVisible(bool(checked))
-        except Exception:  # pragma: no cover
-            pass
-        if self.tool_panel_action is not None and self.tool_panel_action.isChecked() != bool(checked):
-            self.tool_panel_action.blockSignals(True)
-            self.tool_panel_action.setChecked(bool(checked))
-            self.tool_panel_action.blockSignals(False)
-        save_tool_panel_visible(bool(checked))
-
     def _sync_tool_panel(self) -> None:
         """把插件里保存的参数灌进面板（ini 载入 / 滚轮调整 / 工具切换后调用）。"""
         if self.tool_panel is None or not is_alive(self.tool_panel):
             return
         try:
             self.tool_panel.set_wand_params(self.wand_params)
+            self.wand_params = self.tool_panel.wand_params()
             self.tool_panel.set_selection_mode(self.selection_mode)
             self.tool_panel.set_brush_settings(self.brush_radius_px, self.brush_rectangle)
-            self.tool_panel.set_eraser_settings(self.eraser_radius_px, self.eraser_rectangle)
+            self.brush_radius_px, self.brush_rectangle = self.tool_panel.brush_settings()
             self.tool_panel.set_active_tool(self._active_tool_name)
         except Exception:  # pragma: no cover - 面板已销毁
             pass
@@ -1131,15 +1213,6 @@ class ToolboxSegmentationPlugin:
         self.brush_radius_px = int(radius)
         self.brush_rectangle = bool(rectangle)
         save_brush_settings(self.brush_radius_px, self.brush_rectangle)
-        self._apply_brush_to_tool()
-
-    def _on_eraser_params_changed(self) -> None:
-        if self.tool_panel is None or not is_alive(self.tool_panel):
-            return
-        radius, rectangle = self.tool_panel.eraser_settings()
-        self.eraser_radius_px = int(radius)
-        self.eraser_rectangle = bool(rectangle)
-        save_eraser_settings(self.eraser_radius_px, self.eraser_rectangle)
         self._apply_brush_to_tool()
 
     def set_selection_mode(self, mode: str) -> None:
@@ -1159,6 +1232,9 @@ class ToolboxSegmentationPlugin:
 
     def set_wand_params(self, params: MagicWandParams, *, persist: bool = True) -> MagicWandParams:
         """更新魔法棒参数（面板与 Ctrl+滚轮都会走这里）。"""
+        if self.tool_panel is not None and is_alive(self.tool_panel):
+            self.tool_panel.set_wand_params(params)
+            params = self.tool_panel.wand_params()
         self.wand_params = params
         tool = self.active_tool()
         if isinstance(tool, MagicWandTool):
@@ -1166,16 +1242,17 @@ class ToolboxSegmentationPlugin:
             tool.parameters_changed()
         if persist:
             save_wand_settings(params.to_dict(), self.selection_mode)
-        if self.tool_panel is not None and is_alive(self.tool_panel):
-            self.tool_panel.set_wand_params(params)
         return params
 
-    def _preview_display_changed(self, value):
-        tool = self.active_tool()
-        if isinstance(tool, MagicWandTool):
-            tool.only_new = value
-            if tool.has_preview():
-                tool._redraw_preview()
+    def _preview_opacity_changed(self, transparency: int) -> None:
+        if self.preview_layer is not None:
+            self.preview_layer.set_opacity((100 - transparency) / 100)
+        if not self.tool_panel.preview_transparency.isSliderDown():
+            self._save_preview_opacity()
+
+    def _save_preview_opacity(self) -> None:
+        opacity = (100 - self.tool_panel.preview_transparency.value()) / 100
+        update_section("mask", {"preview_opacity": opacity})
 
     def notify_preview_state(self, pixels: int | None) -> None:
         if self.tool_panel is not None and is_alive(self.tool_panel):
@@ -1200,104 +1277,64 @@ class ToolboxSegmentationPlugin:
         self.notify_preview_state(None)
 
     # ------------------------------------------------------------------ 保存工程
+    def open_project(self) -> bool:
+        """打开 QGIS 工程，由工程加载信号恢复分割成果。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self._main_window(), "打开工程文件", last_directory("project"), "QGIS 工程 (*.qgz *.qgs)"
+        )
+        if not path:
+            return False
+        edited_layers = self.iface.editableLayers(True)
+        if self._layers_alive() or QgsProject.instance().isDirty() or edited_layers:
+            buttons = QMessageBox.StandardButton
+            choice = QMessageBox.question(
+                self._main_window(), "打开工程文件", "打开新工程前，是否保存当前工程和分割成果？",
+                buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save,
+            )
+            if choice == buttons.Save:
+                if edited_layers:
+                    self.iface.actionSaveAllEdits().trigger()
+                    if self.iface.editableLayers(True):
+                        return False
+                if not self.save_project():
+                    return False
+            elif choice != buttons.Discard:
+                return False
+        if not self.iface.addProject(path):
+            self.notify(f"无法打开 QGIS 工程：{path}", level=2)
+            return False
+        update_section("project", {"last_directory": str(Path(path).parent)})
+        return True
+
     def save_project(self) -> bool:
         """保存工程：先写分割结果文件，再保存 QGIS 工程（真机反馈 #2）。"""
         if not self._resolve_preview():
             return False
         project = QgsProject.instance()
-        if not project.fileName():
+        first_save = not project.fileName()
+        previous_sidecar_ready = self._sidecar_ready
+        if first_save:
             path, _ = QFileDialog.getSaveFileName(self._main_window(), "保存 QGIS 工程", "", "QGIS (*.qgz)")
             if not path:
                 return False
             project.setFileName(path if Path(path).suffix else path + ".qgz")
-        if not self.save_results():
+        has_mask = self._layers_alive()
+        if has_mask and not self._save_mask_and_labels():
+            if first_save:
+                project.setFileName("")
             return False
         if not project.write():
-            self.notify("QGIS 工程保存失败", level=2)
+            if first_save:
+                project.setFileName("")
+                self._sidecar_ready = previous_sidecar_ready
+            self.notify(f"QGIS 工程保存失败：{project.error()}", level=2)
             return False
-        self.notify("已保存分割成果和 QGIS 工程", level=0)
+        if self._result_save_failed:
+            return False
+        self.notify("已保存分割成果和 QGIS 工程" if has_mask else "已保存 QGIS 工程", level=0)
         return True
 
     # ------------------------------------------------------------------ 导入外部数据
-    def import_vector(self) -> bool:
-        """导入外部矢量标注 → 追加进标注图层并烧录进 Mask（一条可撤销的历史）。"""
-        if not self._mask_ready():
-            return False
-        path, _selected = QFileDialog.getOpenFileName(
-            self._main_window(),
-            "导入矢量标注",
-            str(Path.home()),
-            "矢量文件 (*.gpkg *.shp *.geojson *.json *.kml *.tab);;所有文件 (*)",
-        )
-        if not path:
-            return False
-        layer = QgsVectorLayer(path, "导入矢量", "ogr")
-        if not layer.isValid():
-            self.notify(f"无法打开矢量文件：{path}", level=2)
-            return False
-        annotation = self.annotation_layer
-        target = annotation.layer
-        transform = None
-        try:
-            source_crs = layer.crs()
-            target_crs = target.crs()
-            if source_crs.isValid() and target_crs.isValid() and source_crs != target_crs:
-                from qgis.core import QgsCoordinateTransform
-
-                transform = QgsCoordinateTransform(
-                    source_crs, target_crs, QgsProject.instance()
-                )
-        except Exception:  # pragma: no cover - 坐标系处理失败则不做变换
-            transform = None
-
-        label_index = annotation.label_field_index
-        name_index = annotation.field_index("label")
-        source_index = annotation.field_index("source_tool")
-        source_fields = {field.name() for field in layer.fields()}
-        active_label = int(self.active_label_id())
-        imported = 0
-        target.beginEditCommand("导入矢量标注")
-        for feature in layer.getFeatures():
-            geometry = feature.geometry()
-            if geometry is None or geometry.isEmpty():
-                continue
-            if transform is not None:
-                geometry = QgsGeometry(geometry)
-                try:
-                    geometry.transform(transform)
-                except Exception:  # pragma: no cover
-                    continue
-            new_feature = QgsFeature(target.fields())
-            new_feature.setGeometry(geometry)
-            attributes = [None] * len(target.fields())
-            label_value = active_label
-            for candidate in ("label_id", "class_id", "label", "category"):
-                if candidate in source_fields:
-                    try:
-                        value = feature[candidate]
-                        if value is not None and str(value).strip():
-                            label_value = int(float(value))
-                            break
-                    except (KeyError, TypeError, ValueError):
-                        continue
-            if label_index >= 0:
-                attributes[label_index] = int(label_value)
-            if name_index >= 0:
-                attributes[name_index] = self.label_store.get(label_value).name if self.label_store.get(label_value) else f"类别 {label_value}"
-            if source_index >= 0:
-                attributes[source_index] = "import"
-            new_feature.setAttributes(attributes)
-            if target.addFeature(new_feature):
-                imported += 1
-        target.endEditCommand()
-        if imported == 0:
-            self.notify("没有可导入的面要素", level=2)
-            return False
-        self.notify(
-            f"已导入 {imported} 个要素并烧录进 Mask（可 Ctrl+Z 撤销）", level=0
-        )
-        return True
-
     def _add_action(
         self, text: str, icon_key: str, slot, tooltip: str = "", *, toolbar: bool = False,
     ) -> QAction:
@@ -1308,27 +1345,16 @@ class ToolboxSegmentationPlugin:
         if slot is not None:
             action.triggered.connect(slot)
         if toolbar:
-            self._toolbar.addAction(action)
             self._toolbar_actions.append(action)
         self.iface.addPluginToMenu("图像分割", action)
         self.actions.append(action)
         return action
 
-    def _set_toolbar_expanded(self, expanded: bool) -> None:
-        # 只改变工具栏上的动作，菜单和工具的选中状态仍由原 QAction 管理。
-        for action in self._toolbar_actions:
-            if expanded:
-                self._toolbar.addAction(action)
-            else:
-                self._toolbar.removeAction(action)
-        self._toolbar_toggle.setIcon(icon("toolbar_collapse" if expanded else "toolbar_expand"))
-        self._toolbar_toggle.setText("收起图像分割工具" if expanded else "展开图像分割工具")
-
     def unload(self) -> None:
         """卸载：**必须断开所有全局信号并移除面板**。
 
         真机反馈的根因：不断开信号的话，重载后旧实例会变成"僵尸"——继续响应
-        ``QgsProject.layersAdded`` 并各自建一套 Mask/标注图层（越重载越多，
+        ``QgsProject.layersAdded`` 并各自建一套分割图层（越重载越多，
         而且新实例的清理会被它们再加回来）；不移除 Dock 则每次重载留一个面板，
         主窗口被越撑越高（用户看不到日志面板）。
 
@@ -1336,26 +1362,17 @@ class ToolboxSegmentationPlugin:
         ``/vsimem`` 文件一旦删掉，工程里那个 Mask 图层就变成坏图层，
         下次重载只能删掉重建（图层越积越多、像素也会丢）。保留数据源才能"接管续用"。
         """
+        QApplication.instance().removeEventFilter(self)
         self._disconnect_all_signals()
         self._reset_state(dispose_mask=False)
-        self._close_dual_view()
-        for attribute in ("tool_panel", "label_panel"):
-            panel = getattr(self, attribute, None)
-            if panel is None:
-                continue
-            try:
-                panel.setVisible(False)
-                panel.setParent(None)
-                panel.deleteLater()
-            except Exception:  # pragma: no cover - 已销毁
-                pass
-            setattr(self, attribute, None)
-        if self.export_menu is not None:
-            try:
-                self.iface.removePluginMenu("图像分割", self.export_menu.menuAction())
-            except Exception:  # pragma: no cover
-                pass
-            self.export_menu = None
+        self._close_comparison_views()
+        if self.sidebar is not None and is_alive(self.sidebar):
+            self.sidebar.visibilityChanged.disconnect(self._sync_sidebar_action)
+            self.sidebar.hide()
+            self.iface.removeDockWidget(self.sidebar)
+            self.sidebar.setParent(None)
+            self.sidebar.deleteLater()
+        self.sidebar = self.tool_panel = self.label_panel = None
         for shortcut in self._shortcuts:
             try:
                 shortcut.setEnabled(False)
@@ -1370,6 +1387,7 @@ class ToolboxSegmentationPlugin:
             except Exception:  # pragma: no cover
                 pass
         self.actions = []
+        self.sidebar_action = self.undo_action = self.redo_action = None
         self._toolbar_actions.clear()
         if self._toolbar is not None:
             self.iface.mainWindow().removeToolBar(self._toolbar)
@@ -1381,9 +1399,11 @@ class ToolboxSegmentationPlugin:
         """断开本插件连接的所有全局信号（重载安全的关键）。"""
         project = QgsProject.instance()
         for signal, slot in (
+            (getattr(self.iface, "initializationCompleted", None), self._collapse_on_startup),
             (getattr(project, "cleared", None), self._on_project_changed),
             (getattr(project, "readProject", None), self._restore_project_results),
             (getattr(project, "writeProject", None), self._write_project_results),
+            (getattr(project, "writeMapLayer", None), self._write_result_layer),
             (getattr(project, "layersAdded", None), self._on_layers_added),
             (getattr(project, "layersRemoved", None), self._on_layers_removed),
         ):
@@ -1397,36 +1417,32 @@ class ToolboxSegmentationPlugin:
             self.iface.currentLayerChanged.disconnect(self._on_current_layer_changed)
         except Exception:  # pragma: no cover
             pass
-        canvas = self._map_canvas()
-        if canvas is not None:
-            try:
-                canvas.mapToolSet.disconnect(self._on_map_tool_changed)
-            except Exception:  # pragma: no cover
-                pass
+        self._disconnect_map_tool_hook()
         self._project_hooks_connected = False
         self._raster_hook_connected = False
         self._current_layer_hook_connected = False
-        self._map_tool_hook_connected = False
 
     # ------------------------------------------------------------------ 底图
     def choose_base_image(self) -> bool:
         """文件对话框选择底图并作为分割底图。"""
-        start_dir = str(Path.home())
         path, _selected = QFileDialog.getOpenFileName(
-            self.iface.mainWindow(), "选择分割底图", start_dir, RASTER_FILTER
+            self._main_window(), "选择分割底图", last_base_image_path(), RASTER_FILTER
         )
         if not path:
             return False
         # 同一张影像已在工程里 → 直接复用，避免重复加载出多个底图（真机反馈）
-        existing = self._find_layer_by_source(path)
-        if existing is not None:
-            self.notify(f"该影像已在工程中，直接复用：{existing.name()}", level=1)
-            return self.use_base_layer(existing)
-        layer = self.iface.addRasterLayer(path, Path(path).stem)
+        layer = self._find_layer_by_source(path)
+        if layer is not None:
+            self.notify(f"该影像已在工程中，直接复用：{layer.name()}", level=1)
+        else:
+            layer = self.iface.addRasterLayer(path, Path(path).stem)
         if layer is None or not layer.isValid():
             self.notify(f"无法加载栅格：{path}", level=2)
             return False
-        return self.use_base_layer(layer)
+        if not self.use_base_layer(layer):
+            return False
+        update_section("base_image", {"last_path": path})
+        return True
 
     def use_base_layer(self, layer: QgsRasterLayer) -> bool:
         """把某个栅格图层设为分割底图：处理虚拟参考、（必要时）重建分割图层。"""
@@ -1446,13 +1462,16 @@ class ToolboxSegmentationPlugin:
             if not self._prompt_save_before_switch():
                 return False
         self.base_layer = layer
-        return self.initialize_layers(force=not same_base)
+        initialized = self.initialize_layers(force=not same_base)
+        if initialized and not same_base and is_alive(previous) and previous.id() != layer.id():
+            self._move_layer_node(previous, QgsProject.instance().layerTreeRoot())
+        return initialized
 
     def _prompt_save_before_switch(self) -> bool:
         """切换底图前提示保存工程（旧的分割成果将被重建）。"""
         project = QgsProject.instance()
         message = (
-            "即将切换底图：当前的分割Mask与标注会被**重建**（旧成果不会自动保留）。\n\n"
+            "即将切换底图：当前的分割Mask会被重建（旧成果不会自动保留）。\n\n"
             "是否先保存 QGIS 工程与分割成果？"
         )
         try:
@@ -1494,7 +1513,7 @@ class ToolboxSegmentationPlugin:
 
     # ------------------------------------------------------------------ 数据层
     def initialize_layers(self, force: bool = False) -> bool:
-        """建好/重建分割图层组并接通烧录与魔法棒链路。"""
+        """创建分割Mask和预览Mask。"""
         project = QgsProject.instance()
         self._log(
             f"initialize_layers(force={force}) 开始；当前图层 {self._layer_inventory()}"
@@ -1521,29 +1540,33 @@ class ToolboxSegmentationPlugin:
         if not is_alive(base):
             base = None
             self.base_layer = None
+        state = load_state(project)
         if base is None:
-            base = self._first_raster_layer(project)
+            base = self._saved_base_layer(project, state) or self._first_raster_layer(project)
         self.base_layer = base
 
-        width, height, geotransform, crs_wkt, crs_authid = self._raster_geometry(base)
-        state = load_state(project)
+        width, height, geotransform, crs_wkt, _ = self._raster_geometry(base)
         panel = state.magic_panel_settings
         if panel.get("params"):
             self.wand_params = MagicWandParams(**panel["params"])
             self.selection_mode = panel.get("selection_mode", "single")
             self.brush_radius_px, self.brush_rectangle = panel.get("brush", (10, False))
-            self.eraser_radius_px, self.eraser_rectangle = panel.get("eraser", (12, False))
-        labels = self._labels_from_state_or_sidecar(project, state)
+        labels = self._load_project_labels(project)
         self.label_store.set_labels(labels)
 
         # 已有分割图层则**接管**而不是再建一对（真机反馈：重载插件后图层越积越多）
         mask_layer = self._take_existing_layer(project, ROLE_MASK)
-        annotation_layer = self._take_existing_layer(project, ROLE_ANNOTATIONS)
-        adopted_mask = False
         if mask_layer is not None:
             try:
-                self.mask_cache = MaskCache.adopt(mask_layer)
-                adopted_mask = True
+                if mask_layer.source().startswith("/vsimem/"):
+                    self.mask_cache = MaskCache.adopt(mask_layer)
+                else:
+                    saved_mask, metadata = read_mask_tif(mask_layer.source())
+                    height, width = saved_mask.shape
+                    self.mask_cache = MaskCache(
+                        width, height, metadata.get("geotransform"), metadata.get("crs_wkt"), mask=saved_mask
+                    )
+                    remove_layer(project, mask_layer)
             except Exception as exc:
                 self.notify(f"已有的「分割Mask」不可用（{exc}），将重建", level=2)
                 remove_layer(project, mask_layer)
@@ -1551,70 +1574,59 @@ class ToolboxSegmentationPlugin:
             self.mask_cache = MaskCache(width, height, geotransform, crs_wkt, mask=None)
         self.mask_cache.set_labels(labels)
         self.mask_cache.set_opacity(mask_opacity())
-        if annotation_layer is not None:
-            self.annotation_layer = AnnotationLayer(existing_layer=annotation_layer)
-        else:
-            # 标注图层必须与底图同坐标系，否则烧录位置会错位
-            self.annotation_layer = AnnotationLayer(crs_authid=crs_authid)
-        self.annotation_layer.set_labels(labels)
-
-        active = state.active_label_id or (labels[0].id if labels else None)
-        self._active_label_id = active
-        self.annotation_layer.set_active_label(active, labels)
-
-        # 用分组装我们这两个图层，并把分组置顶 —— 这样底图无论如何都在下面。
-        # **只搬动我们自己的图层**（摘节点 → 校验 → 加入分组），绝不移动底图：
-        # addMapLayer/insertLayer 对已有节点的图层会新建节点（"面板图层变多"的根因），
-        # 而且 QGIS 把新图层追加到图例**末尾**，所以必须靠"分组置顶"来保证可见性。
-        self.group = ensure_group(project)
-        self._ensure_group_on_top()
-        self.group = self.group or ensure_group(project)
-        if annotation_layer is not None:
-            self.group.addLayer(self.annotation_layer.layer)
-        else:
-            add_layer(project, self.annotation_layer.layer, self.group)
-        if adopted_mask:
-            self.group.addLayer(self.mask_cache.layer)
-        else:
-            add_layer(project, self.mask_cache.layer, self.group)
-        self._enforce_layer_order(base)
-        # 收敛保证：保留"我正在用的这两个"，其余同名/同角色的全部删掉
-        removed = self.cleanup_duplicate_layers(
-            self.mask_cache.layer if self.mask_cache.is_alive() else None,
-            self.annotation_layer.layer if is_alive(self.annotation_layer.layer) else None,
-            notify=False,
-        )
-        self._log(
-            f"initialize_layers 结束（清理 {removed} 个多余图层）；"
-            f"当前图层 {self._layer_inventory()}"
-        )
-        # 延后一拍再收敛一次：防止"初始化之后、同一轮事件里"又被其它路径加进来图层
-        # （真机上出现过同一秒两套图层的情况）
-        try:
-            QTimer.singleShot(0, self._deferred_cleanup)
-        except Exception:  # pragma: no cover - 无事件循环
-            pass
-
-        self.burn_controller = BurnController(self.annotation_layer, self.mask_cache)
-        if not self.annotation_layer.layer.isEditable():
-            self.annotation_layer.layer.startEditing()
-        try:
-            self.iface.setActiveLayer(self.annotation_layer.layer)
-        except Exception:  # pragma: no cover - 无 GUI
-            pass
-        self._start_autosave()
-        self._sync_panel()
-        self._rebuild_shortcuts()
-        self._sync_tool_panel()
-        if self.dual_view_action is not None and self.dual_view_action.isChecked():
-            self.toggle_dual_view(True)
-
+        active = state.active_label_id
+        self._active_label_id = active if active in {label.id for label in labels} else (labels[0].id if labels else None)
+        self._attach_mask_layers(project, base)
         self.notify(
             f"[v{PLUGIN_VERSION}] 分割图层已就绪（{width}×{height}，底图："
             f"{base.name() if base else '虚拟网格'}）；{sidecar_summary(project)}",
             level=0,
         )
         return True
+
+    def _attach_mask_layers(self, project, base) -> None:
+        """将预览放在正式 Mask 上面，并选中正式 Mask 的撤销栈。"""
+        cache = self.mask_cache
+        if self.undo_action is not None:
+            stack = cache.layer.undoStack()
+            self.undo_action.setEnabled(stack.canUndo())
+            stack.canUndoChanged.connect(self.undo_action.setEnabled)
+            stack.indexChanged.connect(self._mark_mask_edited)
+        if self.redo_action is not None:
+            stack = cache.layer.undoStack()
+            self.redo_action.setEnabled(stack.canRedo())
+            stack.canRedoChanged.connect(self.redo_action.setEnabled)
+        self.group = ensure_group(project)
+        root = project.layerTreeRoot()
+        if root.children()[0] is not self.group:
+            # Clone before detaching so the registry bridge still finds each layer.
+            original = self.group
+            self.group = original.clone()
+            root.insertChildNode(0, self.group)
+            original.parent().removeChildNode(original)
+        self._move_layer_node(cache.layer, self.group)
+        self._ensure_preview_layer()
+        if is_alive(base):
+            self._move_layer_node(base, self.group)
+        self.iface.setActiveLayer(cache.layer)
+        self._start_autosave()
+        self._sync_panel()
+        self._rebuild_shortcuts()
+        self._sync_tool_panel()
+
+    def _mark_mask_edited(self, _index: int) -> None:
+        QgsProject.instance().setDirty(True)
+
+    def _ensure_preview_layer(self) -> PreviewLayer:
+        if self.preview_layer is None:
+            project = QgsProject.instance()
+            opacity = preview_opacity()
+            if self.tool_panel is not None:
+                opacity = (100 - self.tool_panel.preview_transparency.value()) / 100
+            self.preview_layer = PreviewLayer(self.mask_cache, opacity)
+            project.addMapLayer(self.preview_layer.layer, False)
+            self.group.insertLayer(0, self.preview_layer.layer)
+        return self.preview_layer
 
     def _find_layer_by_source(self, path: str):
         """按数据源路径找已在工程里的图层（避免同一张影像被加载多次）。"""
@@ -1675,131 +1687,35 @@ class ToolboxSegmentationPlugin:
                     pass
         return removed
 
-    def _ensure_group_on_top(self) -> None:
-        """让「Toolbox 分割」分组位于图层树顶部，保证分割结果不被底图盖住。
-
-        **只搬动本插件自己的两个图层**，绝不触碰底图。搬动时逐个摘节点、搬完校验图层
-        仍在工程里（被连带移除就加回去），最后只删除**已空**的旧分组
-        （还有子节点的旧分组保持原样，避免误删用户的图层）。
-        """
-        root = QgsProject.instance().layerTreeRoot()
-        children = root.children()
-        existing = root.findGroup(GROUP_NAME)
-        if existing is not None and children and children[0] is existing:
-            self.group = existing
-            return
-        target = root.insertGroup(0, GROUP_NAME)
-        owned = [
-            layer
-            for layer in (
-                self.annotation_layer.layer if self.annotation_layer is not None else None,
-                self.mask_cache.layer if self.mask_cache is not None else None,
-            )
-            if layer is not None and is_alive(layer)
-        ]
-        for layer in owned:
-            try:
-                node = self._node_for_layer(layer.id())
-                parent = node.parent() if node is not None else None
-                if parent is not None:
-                    try:
-                        parent.removeChildNode(node)  # 只删节点；下面会校验图层是否还在
-                    except Exception:  # pragma: no cover
-                        pass
-                if layer.id() not in QgsProject.instance().mapLayers():
-                    QgsProject.instance().addMapLayer(layer, False)  # 被连带移除则加回
-                target.addLayer(layer)
-            except Exception:  # pragma: no cover
-                continue
-        if existing is not None and existing is not target and not existing.children():
-            try:
-                root.removeChildNode(existing)  # 只删空分组，安全
-            except Exception:  # pragma: no cover
-                pass
-        self.group = target
-
-    def _node_for_layer(self, layer_id: str):
-        """按 layerId 找图层树节点。
-
-        **坑**：``QgsLayerTreeGroup.findLayer(id)`` 在本版本里**不递归**（根层级/子分组里
-        的图层找不到），而 ``findLayers()`` 是递归的 —— 一律用后者，别用 findLayer。
-        """
-        try:
-            for node in QgsProject.instance().layerTreeRoot().findLayers():
-                if node.layerId() == layer_id:
-                    return node
-        except Exception:  # pragma: no cover
-            return None
-        return None
-
-    def _lower_base_layer(self, base) -> bool:
-        """把底图移到图例**末尾**（最下面），保证分割结果不被遮住。
-
-        写法：摘掉它的节点（图层可能因此掉出工程 → 立刻校验并加回），再
-        ``addMapLayer(..., True)`` 追加到末尾（QGIS 新图层总是追加到末尾）。
-        这样**不会**产生重复节点 —— 关键是用 :meth:`_node_for_layer`（递归查找）定位节点。
-        """
-        if base is None or not is_alive(base):
-            return False
+    @staticmethod
+    def _move_layer_node(layer, group) -> None:
         project = QgsProject.instance()
-        root = project.layerTreeRoot()
-        children = root.children()
-        if children and getattr(children[-1], "layerId", lambda: "")() == base.id():
-            return False  # 已经在最下面
-        node = self._node_for_layer(base.id())
+        layer_id = layer.id()
+        node = next((node for node in project.layerTreeRoot().findLayers() if node.layerId() == layer_id), None)
         if node is None:
-            return False
-        parent = node.parent()
-        if parent is None:
-            return False
-        try:
-            parent.removeChildNode(node)
-        except Exception:  # pragma: no cover
-            return False
-        if base.id() not in project.mapLayers():
-            try:
-                project.addMapLayer(base, False)
-            except Exception:  # pragma: no cover
-                return False
-        try:
-            project.addMapLayer(base, True)
-        except Exception:  # pragma: no cover
-            return False
-        return True
+            add_layer(project, layer, group)
+        elif node.parent() is not group or group.children()[-1] is not node:
+            group.addChildNode(node.clone())
+            node.parent().removeChildNode(node)
 
-    def _enforce_layer_order(self, base) -> None:
-        """收尾：分组置顶 + 底图压到最下面 + 清理重复/孤儿节点。
-
-        只搬动``base``（用户的底图）与**我们自己的**两个图层，而且每次搬动都遵循
-        "摘节点 → 校验图层仍在工程里（不在就加回）→ 重新添加"这个唯一验证过
-        不产生重复节点的写法。
-        """
-        orphans = self.normalize_layer_tree()
-        if orphans:
-            self._log(f"图层树清理：删除 {orphans} 个孤儿/重复节点")
-        if self._lower_base_layer(base):
-            self._log("已把底图放到图层树最下方（分割结果不会被遮住）")
-        self._ensure_group_on_top()
-        orphans = self.normalize_layer_tree()
-        if orphans:
-            self._log(f"图层树清理：删除 {orphans} 个重复节点（置顶后）")
-        root = QgsProject.instance().layerTreeRoot()
-        children = root.children()
-        if children and self.group is not None and children[0] is not self.group:
-            self._log("提示：「Toolbox 分割」分组不在图层树最上方，底图可能遮住分割结果")
-        self._log(f"图层顺序检查完成；当前图层 {self._layer_inventory()}")
+    def _saved_base_layer(self, project, state):
+        layer_id = state.display_state.get("base_layer_id")
+        saved = project.mapLayer(layer_id) if layer_id else None
+        if isinstance(saved, QgsRasterLayer) and saved.isValid():
+            return saved
+        source = state.display_state.get("base_source")
+        return self._find_layer_by_source(source) if source else None
 
     def _teardown_layers(self) -> None:
-        """移除**所有**分割图层（按角色属性找，不只插件记住的那两个）。
-
-        注意：这里先把图层从工程里摘掉再复位状态；对象可能已被销毁，
-        所以整个过程都走 :meth:`_reset_state` 的存活检查。
-        """
         project = QgsProject.instance()
-        for role in (ROLE_MASK, ROLE_ANNOTATIONS):
-            for layer in find_layers_by_role(project, role):
-                remove_layer(project, layer)
-        self._reset_state(dispose_mask=True)
+        self._initializing = True
+        try:
+            self._reset_state(dispose_mask=True)
+            for role in (ROLE_MASK, ROLE_PREVIEW, "annotations"):
+                for layer in find_layers_by_role(project, role):
+                    remove_layer(project, layer)
+        finally:
+            self._initializing = False
 
     def _take_existing_layer(self, project: QgsProject, role: str):
         """取该角色的第一个可用图层，并清理多余副本（返回 None 表示没有可用的）。"""
@@ -1818,94 +1734,23 @@ class ToolboxSegmentationPlugin:
             self.notify(f"清理了 {removed} 个重复/失效的分割图层", level=1)
         return keep
 
-    def cleanup_duplicate_layers(
-        self,
-        keep_mask=None,
-        keep_annotation=None,
-        *,
-        notify: bool = True,
-    ) -> int:
-        """自愈：把重复/失效的分割图层清成"只留一套"。
-
-        ``keep_mask`` / ``keep_annotation`` 指定**必须保留**的图层（默认保留"第一个可用"）。
-        初始化末尾会传入"我正在用的那两个"，这样即便发生并发/重复初始化，
-        最终工程里也只会剩下真正在被使用的那一套 —— 不再依赖"谁是第一个"。
-
-        同时按 **角色属性** 与 **图层名**（``分割Mask``/``分割标注`` 前缀）识别，
-        这样连早期版本创建、没有角色属性的图层也能被收拾干净。
-        """
+    def cleanup_duplicate_layers(self, keep_mask=None, *, notify: bool = True) -> int:
+        """保留一份正式 Mask，移除旧版标注和重复的预览图层。"""
         project = QgsProject.instance()
-        removed = 0
-        plan = (
-            (ROLE_MASK, ("分割Mask", "分割 Mask"), keep_mask),
-            (ROLE_ANNOTATIONS, ("分割标注", "分割 标注"), keep_annotation),
+        masks = find_layers_by_role(project, ROLE_MASK)
+        if keep_mask is None:
+            keep_mask = next((layer for layer in masks if layer.isValid()), None)
+        preview = self.preview_layer.layer if self.preview_layer else None
+        obsolete = (
+            [layer for layer in masks if layer is not keep_mask]
+            + [layer for layer in find_layers_by_role(project, ROLE_PREVIEW) if layer is not preview]
+            + find_layers_by_role(project, "annotations")
         )
-        for role, prefixes, keep in plan:
-            candidates: list = []
-            seen: set[str] = set()
-            for layer in find_layers_by_role(project, role):
-                if layer.id() not in seen:
-                    candidates.append(layer)
-                    seen.add(layer.id())
-            for layer in list(project.mapLayers().values()):
-                try:
-                    if layer.id() in seen:
-                        continue
-                    name = layer.name()
-                except Exception:  # pragma: no cover - 已销毁
-                    continue
-                if any(name.startswith(prefix) for prefix in prefixes):
-                    candidates.append(layer)
-                    seen.add(layer.id())
-            if not candidates:
-                continue
-            keep_layer = keep if keep is not None else None
-            if keep_layer is None:
-                for layer in candidates:
-                    try:
-                        if layer.isValid():
-                            keep_layer = layer
-                            break
-                    except Exception:  # pragma: no cover
-                        continue
-            for layer in candidates:
-                if layer is keep_layer:
-                    try:
-                        layer.setCustomProperty(ROLE_PROPERTY, role)
-                    except Exception:  # pragma: no cover
-                        pass
-                    continue
-                remove_layer(project, layer)
-                removed += 1
-        if removed and notify:
-            self.notify(
-                f"已清理 {removed} 个重复/失效的分割图层（只保留一套）", level=1
-            )
-        return removed
-
-    def _deferred_cleanup(self) -> None:
-        """事件循环下一拍再清一次（只留正在用的那两个图层）。"""
-        try:
-            keep_mask = (
-                self.mask_cache.layer
-                if self.mask_cache is not None and self.mask_cache.is_alive()
-                else None
-            )
-            keep_annotation = (
-                self.annotation_layer.layer
-                if self.annotation_layer is not None and is_alive(self.annotation_layer.layer)
-                else None
-            )
-            removed = self.cleanup_duplicate_layers(
-                keep_mask, keep_annotation, notify=False
-            )
-            if removed:
-                self._log(
-                    f"延后清理：删除了 {removed} 个初始化后新增的多余分割图层；"
-                    f"当前图层 {self._layer_inventory()}"
-                )
-        except Exception:  # pragma: no cover - 清理失败不影响主流程
-            pass
+        for layer in obsolete:
+            remove_layer(project, layer)
+        if obsolete and notify:
+            self.notify(f"已清理 {len(obsolete)} 个多余的分割图层", level=1)
+        return len(obsolete)
 
     def _layer_inventory(self) -> list[str]:
         """当前工程的图层清单（名字/角色），用于排障日志。"""
@@ -1923,19 +1768,16 @@ class ToolboxSegmentationPlugin:
                 inventory.append("<已销毁>")
         return inventory
 
-    def _labels_from_state_or_sidecar(self, project: QgsProject, state: DocumentState) -> list[LabelClass]:
-        """标签来源优先级：工程状态 → 分割结果文件夹中的 labels.json → 默认标签。"""
-        labels = self.label_store.labels()
-        if labels and state.active_label_id is not None:
-            return labels
+    def _load_project_labels(self, project: QgsProject) -> list[LabelClass]:
+        """优先读取工程自己的标签文件。"""
         paths = project_sidecar_paths(project)
         payload = read_labels_json(paths["labels"])
-        if payload:
+        if payload is not None:
             try:
                 return [LabelClass.from_dict(item) for item in payload]
             except (TypeError, ValueError):
                 pass
-        return labels
+        return self.label_store.labels()
 
     @staticmethod
     def _class_color(value):
@@ -1959,17 +1801,15 @@ class ToolboxSegmentationPlugin:
 
     def clear_mask(self):
         from qgis.PyQt.QtWidgets import QMessageBox
-        from .adapters.undo import push_mask_patch
         if not self._mask_ready() or not self._resolve_preview():
             return False
         if QMessageBox.question(self._main_window(), "清空 Mask", "清空全部 Mask 像素？可撤销。") != QMessageBox.StandardButton.Yes:
             return False
         cache = self.mask_cache
-        return push_mask_patch(self.annotation_layer.layer, cache, (0,0,cache.width,cache.height), cache.mask, np.zeros_like(cache.mask), "清空 Mask")
+        return push_mask_patch(cache.layer, cache, (0,0,cache.width,cache.height), cache.mask, np.zeros_like(cache.mask), "清空 Mask")
 
     def restore_autosave(self):
         from .core.project_io import load_autosave
-        from .adapters.undo import push_mask_patch
         from qgis.PyQt.QtWidgets import QMessageBox
         if not self._mask_ready():
             return False
@@ -1984,167 +1824,131 @@ class ToolboxSegmentationPlugin:
             return False
         if QMessageBox.question(self._main_window(), "恢复自动保存", "用自动保存快照恢复 Mask 和标签？") != QMessageBox.StandardButton.Yes:
             return False
-        push_mask_patch(self.annotation_layer.layer, cache, (0,0,cache.width,cache.height), cache.mask, mask, "恢复自动保存")
-        if state.get("labels"):
-            self.label_store.set_labels([LabelClass.from_dict(v) for v in state["labels"]])
-            cache.set_labels(self.label_store.labels())
-            self._sync_panel()
-            self._rebuild_shortcuts()
-        if "annotations" in state:
-            from qgis.core import QgsFeature, QgsGeometry
-            layer = self.annotation_layer.layer
-            self.burn_controller.disconnect_signals()
-            layer.deleteFeatures([feature.id() for feature in layer.getFeatures()])
-            for entry in state["annotations"]:
-                if entry is None:
-                    continue
-                wkt, label_id, source_tool = entry
-                feature = QgsFeature(layer.fields())
-                feature.setGeometry(QgsGeometry.fromWkt(wkt))
-                feature["label_id"] = label_id
-                feature["source_tool"] = source_tool
-                layer.addFeature(feature)
-            layer.undoStack().clear()
-            self.burn_controller = BurnController(self.annotation_layer, cache)
-            self.burn_controller.adopt_current_state()
-            cache.set_mask(mask)
-            cache.flush()
-        self._active_label_id = state.get("active_label_id") or self.active_label_id()
-        self.annotation_layer.refresh_labels(self.label_store.labels(), self.active_label_id())
+        if not self._resolve_preview():
+            return False
+        labels = state.get("labels")
+        if labels is not None:
+            self.label_store.set_labels([LabelClass.from_dict(value) for value in labels])
+        cache.layer.undoStack().clear()
+        release_commands(cache.layer)
+        cache.set_mask(mask)
+        cache.set_labels(self.label_store.labels())
+        cache.flush()
+        active = state.get("active_label_id")
+        labels = self.label_store.labels()
+        self._active_label_id = active if active in {label.id for label in labels} else (labels[0].id if labels else None)
         self._sync_panel()
+        self._rebuild_shortcuts()
         self._persist_labels()
-        self.notify("已恢复自动保存 Mask、标注和标签", 0)
+        self.notify("已恢复自动保存的 Mask 和标签", 0)
         return True
-
-    def export_class_masks(self):
-        if not self._mask_ready():
-            return False
-        directory = QFileDialog.getExistingDirectory(self._main_window(), "分标签导出 Mask")
-        if not directory:
-            return False
-        from .core.project_io import write_mask_tif
-        for value in np.unique(self.mask_cache.mask):
-            if value:
-                write_mask_tif(str(Path(directory) / f"class_{value}.tif"), (self.mask_cache.mask == value).astype(np.uint16), self.mask_cache.geotransform, self.mask_cache.crs_wkt)
-        self.notify(f"已分标签导出：{directory}", 0)
-        return True
-
-    def show_pixel_info(self):
-        from .tools.pixel_info_tool import PixelInfoTool
-        if self._mask_ready():
-            canvas = self._map_canvas()
-            canvas.setMapTool(PixelInfoTool(canvas, ToolContext(self)))
 
     def active_label_id(self) -> int:
         return int(self._active_label_id or 0)
 
+    def eventFilter(self, watched, event) -> bool:
+        event_type = event.type()
+        if (
+            event_type not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+            or self.undo_action is None
+            or not self.undo_action.isEnabled()
+            or not self._toolbar_toggle.isChecked()
+            or not event.matches(QKeySequence.StandardKey.Undo)
+            or not self._layers_alive()
+        ):
+            return False
+        tool = self.active_tool()
+        for canvas in (self.iface.mapCanvas(), *self._comparison_views):
+            if watched is canvas or (canvas is not None and watched is canvas.viewport()):
+                if canvas.currentLayer() is self.mask_cache.layer or (tool is not None and canvas.mapTool() is tool):
+                    # ShortcutOverride prevents the native QGIS Undo shortcut from
+                    # consuming the key before the canvas receives KeyPress.
+                    event.accept()
+                    if event_type == QEvent.Type.KeyPress:
+                        self.undo_action.trigger()
+                    return True
+                break
+        return False
+
+    def _undo_mask_edit(self) -> None:
+        if self._layers_alive():
+            self.mask_cache.layer.undoStack().undo()
+
+    def _redo_mask_edit(self) -> None:
+        if self._layers_alive():
+            self.mask_cache.layer.undoStack().redo()
+
     # ------------------------------------------------------------------ 成果
     def save_results(self) -> bool:
-        """保存分割结果：mask.tif + annotations.gpkg + labels.json + 工程状态。"""
+        """保存 Mask、标签表和工程状态。"""
         if not self._layers_alive():
             self.notify("请先初始化分割图层", level=2)
             return False
         if not self._resolve_preview():
             return False
+        return self._save_mask_and_labels()
+
+    def _save_mask_and_labels(self) -> bool:
         project = QgsProject.instance()
-        paths = ensure_project_sidecars(project)
-        self._sidecar_ready = True
         try:
+            paths = ensure_project_sidecars(project)
             self.mask_cache.save_to(paths["mask"])
-            write_annotations(self.annotation_layer.layer, paths["annotations"])
             state = self._document_state()
             save_labels_json(paths["labels"], state, self.label_store.labels())
             save_state(project, state)
         except Exception as exc:  # pragma: no cover - IO 失败
             self.notify(f"保存失败：{exc}", level=2)
             return False
+        self._sidecar_ready = True
+        self._result_save_failed = False
         self.notify(f"分割成果已保存：{paths['dir']}", level=0)
         if not is_project_saved(project):
             self.notify("注意：当前 QGIS 工程尚未保存，成果在临时目录里；请保存工程。", level=2)
         return True
 
     def load_results(self) -> bool:
-        """恢复分割结果：Mask / 标注 / 标签表一起加载回来。"""
+        """从工程分割结果文件恢复 Mask 和标签。"""
         project = QgsProject.instance()
         paths = project_sidecar_paths(project)
         mask_path = Path(paths["mask"])
-        annotations_path = Path(paths["annotations"])
-        if not mask_path.is_file() and not annotations_path.is_file():
-            self.notify(f"分割结果文件夹里没有可恢复的成果：{paths['dir']}", level=2)
+        if not mask_path.is_file():
+            self.notify(f"分割结果文件夹里没有可恢复的 Mask：{paths['dir']}", level=2)
             return False
         try:
-            mask, metadata = (
-                read_mask_tif(mask_path) if mask_path.is_file() else (None, {})
-            )
+            mask, metadata = read_mask_tif(mask_path)
         except Exception as exc:
             self.notify(f"读取 Mask 失败：{exc}", level=2)
             return False
 
         self._teardown_layers()
-        for role in (ROLE_MASK, ROLE_ANNOTATIONS):
-            for layer in find_layers_by_role(project, role):
-                remove_layer(project, layer)
-        label_payload = read_labels_json(paths["labels"])
-        if label_payload:
-            try:
-                self.label_store.set_labels([LabelClass.from_dict(item) for item in label_payload])
-            except (TypeError, ValueError):
-                pass
+        state = load_state(project)
+        self.label_store.set_labels(self._load_project_labels(project))
         labels = self.label_store.labels()
-
-        if mask is not None:
-            height, width = mask.shape
-            geotransform = tuple(metadata.get("geotransform") or pixel_geotransform(height))
-            crs_wkt = metadata.get("crs_wkt")
-        else:
-            width, height, geotransform, crs_wkt, _authid = self._raster_geometry(self.base_layer)
-
-        self.mask_cache = MaskCache(width, height, geotransform, crs_wkt, mask=mask)
+        height, width = mask.shape
+        geotransform = tuple(metadata.get("geotransform") or pixel_geotransform(height))
+        self.mask_cache = MaskCache(width, height, geotransform, metadata.get("crs_wkt"), mask=mask)
         self.mask_cache.set_labels(labels)
         self.mask_cache.set_opacity(mask_opacity())
-
-        crs_authid = None
-        if crs_wkt:
-            from qgis.core import QgsCoordinateReferenceSystem
-
-            crs = QgsCoordinateReferenceSystem.fromWkt(crs_wkt)
-            crs_authid = crs.authid() if crs.isValid() and crs.authid() else None
-        self.annotation_layer = AnnotationLayer(crs_authid=crs_authid or "EPSG:3857")
-        if annotations_path.is_file():
-            source = open_annotations(str(annotations_path))
-            if source is not None:
-                self.annotation_layer.layer.dataProvider().addFeatures(list(source.getFeatures()))
-                source = None  # 不持有分割结果文件的读取句柄，Windows 下后续保存才能原子替换。
-        self.annotation_layer.set_labels(labels)
-        active = load_state(project).active_label_id
+        active = state.active_label_id
         self._active_label_id = active if active in {label.id for label in labels} else (labels[0].id if labels else None)
-        self.annotation_layer.set_active_label(self._active_label_id, labels)
-
-        self.group = ensure_group(project)
-        add_layer(project, self.mask_cache.layer, self.group)
-        add_layer(project, self.annotation_layer.layer, self.group)
-        self.burn_controller = BurnController(self.annotation_layer, self.mask_cache)
-        adopted = self.burn_controller.adopt_current_state()
-        if not self.annotation_layer.layer.isEditable():
-            self.annotation_layer.layer.startEditing()
-        self._start_autosave()
-        self._sync_panel()
-        self._rebuild_shortcuts()
-        self.notify(
-            f"已恢复分割结果：Mask {width}×{height}、标注 {adopted} 条（{paths['dir']}）", level=0
-        )
+        if not is_alive(self.base_layer):
+            self.base_layer = self._saved_base_layer(project, state) or self._first_raster_layer(project)
+        self._sidecar_ready = True
+        self._attach_mask_layers(project, self.base_layer)
+        self.notify(f"已恢复分割Mask（{width}×{height}）：{paths['dir']}", level=0)
         return True
 
     def _document_state(self) -> DocumentState:
         state = load_state(QgsProject.instance())
-        state.active_label_id = self.active_label_id() or state.active_label_id
+        state.active_label_id = self._active_label_id
         state.magic_panel_settings = {"params": self.wand_params.to_dict(), "selection_mode": self.selection_mode,
-            "brush": [self.brush_radius_px, self.brush_rectangle], "eraser": [self.eraser_radius_px, self.eraser_rectangle]}
-        if self.dual_view is not None and is_alive(self.dual_view):
-            state.display_state["dual_view"] = {"hidden": list(self.dual_view.hidden_layers),
-                "sync_extent": self.dual_view.synchronizer.sync_extent, "sync_cursor": self.dual_view.synchronizer.sync_cursor, "independent": self.dual_view.independent_layers.isChecked()}
-        if self.base_layer:
+            "brush": [self.brush_radius_px, self.brush_rectangle]}
+        if is_alive(self.base_layer):
             state.display_state["base_source"] = self.base_layer.source()
+            state.display_state["base_layer_id"] = self.base_layer.id()
+        else:
+            state.display_state.pop("base_source", None)
+            state.display_state.pop("base_layer_id", None)
         return state
 
     # ------------------------------------------------------------------ 自动保存
@@ -2179,7 +1983,6 @@ class ToolboxSegmentationPlugin:
             write_mask_tif(snapshot, self.mask_cache.mask, self.mask_cache.geotransform, self.mask_cache.crs_wkt)
             state = json.loads(self._document_state().to_json())
             state["labels"] = [label.to_dict() for label in self.label_store.labels()]
-            state["annotations"] = [self.annotation_layer.wkt_and_label(feature.id()) for feature in self.annotation_layer.layer.getFeatures()]
             state["base_source"] = self.base_layer.source() if self.base_layer else None
             save_autosave(path, state, mask_path=snapshot)
             return True
@@ -2207,23 +2010,27 @@ class ToolboxSegmentationPlugin:
         if canvas is None:
             return
         self._uncheck_tool_actions(except_name=tool_name)
-        context = ToolContext(self, canvas)
         if not self._resolve_preview():
             return
+        if self._toolbar_toggle is not None and not self._toolbar_toggle.isChecked():
+            self._toggle_workspace(True)
+        self.iface.setActiveLayer(self.mask_cache.layer)
+        context = ToolContext(self, canvas)
         if tool_name == "select":
             tool = MaskSelectionTool(canvas, context)
         elif tool_name == "magic_wand":
             tool = MagicWandTool(canvas, context)
-            if self.tool_panel:
-                tool.only_new = self.tool_panel.only_new.isChecked()
         elif tool_name in ("brush", "eraser"):
             tool = PaintTool(canvas, context, erase=(tool_name == "eraser"))
         elif tool_name == "rectangle":
             tool = RectangleDrawTool(canvas, context)
         elif tool_name == "polygon":
             tool = PolygonDrawTool(canvas, context)
+        elif tool_name == "pixel_info":
+            tool = PixelInfoTool(canvas, context)
         else:  # pragma: no cover - 防御
             return
+        self._clear_tool_hover()
         self.magic_wand_tool = tool  # 统一保存"当前插件工具"
         self._active_tool_name = tool_name
         canvas.setMapTool(tool)
@@ -2236,6 +2043,7 @@ class ToolboxSegmentationPlugin:
             "eraser": "橡皮擦：按住左键擦除为背景（Ctrl+滚轮调半径；[ ] 也可）",
             "rectangle": "矩形：按下拖动松手即成面（自动烧录进 Mask）",
             "polygon": "多边形：按下左键拖动连续绘制，双击/右键/回车结束，Esc 取消",
+            "pixel_info": "像素信息：单击地图查询原值、渲染 RGB 和 Mask 类别",
         }
         self.notify(hints.get(tool_name, tool_name), level=1)
 
@@ -2247,14 +2055,18 @@ class ToolboxSegmentationPlugin:
         return tool
 
     def _activate_canvas(self, canvas):
-        if canvas is self._editing_canvas:
+        if canvas is self._map_canvas():
             return
         if not self._resolve_preview():
             return
+        self._clear_tool_hover()
         name = self._active_tool_name
         old = self.active_tool()
         if old is not None:
+            self._disconnect_map_tool_hook()
             old.canvas.unsetMapTool(old)
+            self._restore_pan_tool(old.canvas)
+            self.magic_wand_tool = None
         self._editing_canvas = canvas
         if name:
             self.activate_tool(name, True)
@@ -2271,13 +2083,16 @@ class ToolboxSegmentationPlugin:
         """停用指定工具（若是当前工具则从画布上摘掉）。"""
         if getattr(self, "_active_tool_name", None) != tool_name:
             return
+        self._clear_tool_hover()
         canvas = self._map_canvas()
         tool = self.magic_wand_tool
         self.magic_wand_tool = None
         self._active_tool_name = None
         if canvas is not None and tool is not None:
             try:
+                self._disconnect_map_tool_hook()
                 canvas.unsetMapTool(tool)
+                self._restore_pan_tool(canvas)
             except Exception:  # pragma: no cover - 已被替换/销毁
                 pass
 
@@ -2295,25 +2110,72 @@ class ToolboxSegmentationPlugin:
 
     def _connect_map_tool_hook(self, canvas) -> None:
         """用户切回 QGIS 原生工具时，同步取消插件工具按钮的勾选状态。"""
-        if self._map_tool_hook_connected:
+        if canvas is self._map_tool_hook_canvas:
             return
-        try:
-            canvas.mapToolSet.connect(self._on_map_tool_changed)
-            self._map_tool_hook_connected = True
-        except Exception:  # pragma: no cover - 老版本
-            pass
+        self._disconnect_map_tool_hook()
+        canvas.mapToolSet.connect(self._on_map_tool_changed)
+        self._map_tool_hook_canvas = canvas
+
+    def _disconnect_map_tool_hook(self) -> None:
+        canvas = self._map_tool_hook_canvas
+        self._map_tool_hook_canvas = None
+        if is_alive(canvas):
+            canvas.mapToolSet.disconnect(self._on_map_tool_changed)
+
+    def _restore_pan_tool(self, canvas) -> None:
+        view = self._comparison_views.get(canvas)
+        if view is not None:
+            canvas.setMapTool(view.pan_tool)
+        elif canvas is self.iface.mapCanvas():
+            self.iface.actionPan().trigger()
 
     def _on_map_tool_changed(self, new_tool, _old_tool) -> None:
         if new_tool is self.magic_wand_tool:
             return
+        self._clear_tool_hover()
         self.magic_wand_tool = None
         self._active_tool_name = None
         self._uncheck_tool_actions()
+        if self.tool_panel is not None and is_alive(self.tool_panel):
+            self.tool_panel.set_active_tool(None)
+
+    def _show_tool_hover(self, canvas, position) -> None:
+        tool = self.active_tool()
+        if position is None:
+            if canvas is self._hover_canvas:
+                self._clear_tool_hover()
+            elif isinstance(tool, PaintTool) and canvas is tool.canvas and self._hover_canvas is None:
+                tool.clear_footprint()
+            return
+        if tool is None or canvas is tool.canvas:
+            self._clear_tool_hover()
+            return
+        if canvas is not self._hover_canvas:
+            self._clear_tool_hover()
+            self._hover_canvas = canvas
+            canvas.viewport().setCursor(tool.canvas.cursor())
+        if isinstance(tool, PaintTool):
+            point = canvas.getCoordinateTransform().toMapCoordinatesF(position.x(), position.y())
+            tool.queue_footprint(point, canvas=canvas)
+
+    def _clear_tool_hover(self) -> None:
+        canvas = self._hover_canvas
+        if canvas is None:
+            return
+        self._hover_canvas = None
+        if is_alive(canvas):
+            canvas.viewport().unsetCursor()
+        tool = self.active_tool()
+        if isinstance(tool, PaintTool):
+            tool.clear_footprint()
 
     # ------------------------------------------------------------------ 笔刷设置
     def set_brush_radius(self, radius: int) -> int:
         """设置笔刷半径（图像像素）：写回设置文件、同步面板与当前激活的工具。"""
         self.brush_radius_px = int(max(1, min(400, int(radius))))
+        if self.tool_panel is not None and is_alive(self.tool_panel):
+            radius_input = self.tool_panel.brush_radius
+            self.brush_radius_px = max(radius_input.minimum(), min(radius_input.maximum(), self.brush_radius_px))
         save_brush_settings(self.brush_radius_px, self.brush_rectangle)
         self._sync_brush_ui()
         return self.brush_radius_px
@@ -2325,41 +2187,18 @@ class ToolboxSegmentationPlugin:
         self._sync_brush_ui()
         return self.brush_rectangle
 
-    def set_eraser_radius(self, radius: int) -> int:
-        """橡皮擦半径（独立于笔刷）。"""
-        self.eraser_radius_px = int(max(1, min(400, int(radius))))
-        save_eraser_settings(self.eraser_radius_px, self.eraser_rectangle)
-        self._sync_brush_ui()
-        return self.eraser_radius_px
-
-    def set_eraser_rectangle(self, rectangle: bool) -> bool:
-        """橡皮擦足迹形状。"""
-        self.eraser_rectangle = bool(rectangle)
-        save_eraser_settings(self.eraser_radius_px, self.eraser_rectangle)
-        self._sync_brush_ui()
-        return self.eraser_rectangle
-
     def _sync_brush_ui(self) -> None:
-        """把笔刷/橡皮擦参数同步到两个面板与正在使用的工具（避免四处不一致）。"""
-        if self.label_panel is not None and is_alive(self.label_panel):
-            try:
-                self.label_panel.set_brush_settings(self.brush_radius_px, self.brush_rectangle)
-            except Exception:  # pragma: no cover - 面板已销毁
-                pass
+        """把笔刷和橡皮擦参数同步到侧栏和当前工具。"""
         self._sync_tool_panel()
         self._apply_brush_to_tool()
 
     def _apply_brush_to_tool(self) -> None:
-        """按当前工具是笔刷还是橡皮擦，把对应参数塞进工具并重画足迹。"""
+        """更新当前绘制工具的共用参数并重画足迹。"""
         tool = self.active_tool()
         if not isinstance(tool, PaintTool):
             return
-        if tool.erase:
-            tool.radius_px = self.eraser_radius_px
-            tool.rectangle = self.eraser_rectangle
-        else:
-            tool.radius_px = self.brush_radius_px
-            tool.rectangle = self.brush_rectangle
+        tool.radius_px = self.brush_radius_px
+        tool.rectangle = self.brush_rectangle
         try:
             tool.refresh_footprint()
         except Exception:  # pragma: no cover
